@@ -517,6 +517,9 @@ async function toggleFavorite(clip) {
 function Player({ clip, base, onClose, onDeleted, onChanged }) {
   const video = useRef(null);
   const mic = useRef(null);
+  const closing = useRef(false);   // player is going away: errors from tearing down the audio are expected
+  const micRetried = useRef(false);
+  const micSrc = useRef("");       // the mic track URL for the clip as it is now (favoriting moves it)
   const lastTime = useRef(0);      // where playback was, so a moved clip resumes in place
   const resume = useRef(null);     // { t, play } to apply after the source changes
   const firstPath = useRef(clip.path);
@@ -527,6 +530,24 @@ function Player({ clip, base, onClose, onDeleted, onChanged }) {
   const [err, setErr] = useState("");
   const hasMic = (clip.audio_tracks || 0) > 1;
   const micUrl = () => `${base}/audio?${q(clip)}&t=1`;
+
+  // A real failure shows a toast. Errors while closing the player, or one-off
+  // errors while a favorited clip is being moved, are retried once and otherwise ignored.
+  function onMicError() {
+    const a = mic.current;
+    if (closing.current || !a || !a.getAttribute("src")) return;
+    if (!micRetried.current) {
+      micRetried.current = true;
+      setTimeout(() => {
+        const m = mic.current;
+        if (closing.current || !m) return;
+        m.src = micSrc.current;
+        if (video.current) m.currentTime = video.current.currentTime;
+      }, 700);
+      return;
+    }
+    toast("Mic track", "Couldn't load the mic track", 4000);
+  }
 
   // Keep the separate mic track in step with the video.
   useEffect(() => {
@@ -549,8 +570,10 @@ function Player({ clip, base, onClose, onDeleted, onChanged }) {
   useEffect(() => {
     if (video.current) video.current.muted = mode === "mic";
     if (mode !== "game" && !mic.current) {
-      mic.current = new Audio(micUrl());
-      mic.current.addEventListener("error", () => toast("Mic track", "Couldn't load the mic track", 4000));
+      micSrc.current = micUrl();
+      mic.current = new Audio(micSrc.current);
+      mic.current.addEventListener("canplay", () => { micRetried.current = false; });
+      mic.current.addEventListener("error", onMicError);
     }
   }, [mode]);
 
@@ -559,14 +582,22 @@ function Player({ clip, base, onClose, onDeleted, onChanged }) {
     if (clip.path === firstPath.current) return;
     firstPath.current = clip.path;
     if (!resume.current) resume.current = { t: lastTime.current, play: !paused };
+    micSrc.current = micUrl();
     if (mic.current) {
       mic.current.pause();
-      mic.current.src = micUrl();
+      micRetried.current = false;
+      mic.current.src = micSrc.current;
     }
   }, [clip.path]);
 
   useEffect(() => () => {
-    if (mic.current) { mic.current.pause(); mic.current.src = ""; }
+    closing.current = true;
+    if (mic.current) {
+      mic.current.removeEventListener("error", onMicError);
+      mic.current.pause();
+      mic.current.removeAttribute("src");
+      mic.current.load();
+    }
     if (video.current) { video.current.pause(); video.current.removeAttribute("src"); video.current.load(); }
   }, []);
 
@@ -660,11 +691,6 @@ function ClipsPage() {
   };
   useEffect(() => { load(); }, []);
 
-  let h264 = "?";
-  try {
-    h264 = document.createElement("video").canPlayType('video/mp4; codecs="avc1.640028, mp4a.40.2"') || "no";
-  } catch (e) { /* ignore */ }
-
   const shown = data && data.clips ? data.clips.filter((c) => !favsOnly || c.favorite) : [];
   const nFavs = data && data.clips ? data.clips.filter((c) => c.favorite).length : 0;
 
@@ -715,10 +741,24 @@ function ClipsPage() {
         btn({ onClick: () => setFavsOnly(!favsOnly), style: { flex: "none", width: "190px" } },
           favsOnly ? "Showing: ★ Favorites" : "Showing: All clips"),
       ),
-      h("div", { style: { color: "#5c636b", fontSize: "11px" } }, `H.264: ${h264}`),
     ),
     body,
   );
+}
+
+// Decky's title style is large for a three-word name: keep its look, 30% smaller
+// than whatever size Decky's stylesheet gives it.
+const TITLE_SCALE = 0.7;
+
+function TitleView() {
+  const ref = useRef(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const px = parseFloat(window.getComputedStyle(el).fontSize);
+    if (px > 0) el.style.fontSize = `${Math.round(px * TITLE_SCALE * 10) / 10}px`;
+  }, []);
+  return h("div", { ref, className: staticClasses.Title, style: { whiteSpace: "nowrap" } }, PLUGIN_NAME);
 }
 
 function Icon() {
@@ -763,7 +803,7 @@ export default function () {
 
   return {
     name: PLUGIN_NAME,
-    titleView: h("div", { className: staticClasses.Title }, PLUGIN_NAME),
+    titleView: h(TitleView, null),
     content: h(Content, null),
     icon: h(Icon, null),
     onDismount() {
