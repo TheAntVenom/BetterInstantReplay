@@ -13,12 +13,22 @@ running in the background. When something good happens, **hold the shortcut
 - Save to internal storage (`~/Videos/Better Instant Replay`) or the SD card.
 - Optional microphone recording, saved as its own audio track (game audio is
   track 1, the mic is track 2), so you can mute or edit it separately. Pick
-  which mic in the panel.
+  which mic in Settings › Audio.
+- The quick menu panel holds the replay switch, a quick-save button and
+  **View clips** / **⚙ Settings**. Settings is a full-screen page (Audio,
+  Recording, Shortcut, Troubleshooting). Hold − or + to change the quick-save
+  length faster.
 - **View clips** opens a full-screen Clips page in Gaming Mode: thumbnails of
   every clip (internal and SD card), a preview player with Game / Mic / Both
-  audio, favorites and delete. Favoriting moves a clip into a `Favorites`
+  audio and full screen, favorites and delete. Favoriting moves a clip into a `Favorites`
   subfolder of its clip folder, and unfavoriting moves it back, so you can
-  manage them in any file manager. The backend serves clips to it from a small web server on
+  manage them in any file manager. **Trim** cuts a clip without re-encoding
+  (a stream copy, every audio track kept, seconds even for long clips): the
+  start snaps to the keyframe before it so the cut is clean, the end can be any
+  frame. The trim is saved as `<name> (trim).mp4`, or replaces the original if
+  you tick "Discard original". **Edit** renames a clip, picks its thumbnail
+  from any frame (remembered in the plugin's `thumbnails.json`, never written
+  into the clip), and holds Delete. The backend serves clips to it from a small web server on
   `127.0.0.1` (random port and token, clip folders only).
 
 ## Install (no store needed)
@@ -47,8 +57,8 @@ Deck uses (read from `/etc/pacman.conf`). It checks them against the
 repository's SHA-256 sums, unpacks them into the plugin's data folder, and
 switches to method 1. Nothing is installed system-wide and no root is needed.
 If the server's version doesn't match your installed GStreamer, it downloads
-the full matching GStreamer stack instead. The **Download capture parts**
-button in the panel re-runs this.
+the full matching GStreamer stack instead. **Settings › Troubleshooting ›
+Capture parts** re-runs this.
 
 Buttons: Steam removed `SteamClient.Input.RegisterForControllerStateChanges`
 (the reason the old Decky Recorder broke), and its replacement only reports
@@ -60,9 +70,10 @@ press/release events to the frontend.
 The frontend (`dist/index.js`) is a hand-written ES module with no build step.
 It times the hold, plays the tick, shows toasts, and calls `save_clip`.
 
-Troubleshooting is in the plugin panel: **Run diagnostics** shows which
-capture parts SteamOS has and the last lines of the capture log, and **Show
-button codes** toasts the raw button bits.
+Troubleshooting is in **Settings › Troubleshooting**: **Diagnostics** shows which
+capture parts SteamOS has, whether the controller is being read, the frame
+timing and colour of your newest clip, and the last lines of the capture log.
+If the button combo isn't detected, the panel says so at the top.
 
 ## Credits
 

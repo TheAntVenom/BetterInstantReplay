@@ -11,9 +11,10 @@ const h = React.createElement;
 const { useState, useEffect, useRef } = React;
 const DFL = window.DFL;
 const { PanelSection, PanelSectionRow, ButtonItem, ToggleField, DropdownItem, Field, Router, staticClasses,
-  Focusable, DialogButton, ConfirmModal, showModal, Navigation } = DFL;
+  Focusable, DialogButton, ConfirmModal, showModal, Navigation, TextField } = DFL;
 
 const CLIPS_ROUTE = "/better-instant-replay/clips";
+const SETTINGS_ROUTE = "/better-instant-replay/settings";
 
 const api = window.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit.connect(1, PLUGIN_NAME);
 const call = (method, ...args) => api.call(method, ...args);
@@ -121,6 +122,29 @@ function beep() {
   }
 }
 
+// Two short notes, one after the other: a quiet confirmation sound.
+function blip(freqs) {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+    freqs.forEach((f, i) => {
+      const t = audioCtx.currentTime + i * 0.08;
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.type = "sine";
+      o.frequency.value = f;
+      g.gain.setValueAtTime(0.15, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+      o.connect(g);
+      g.connect(audioCtx.destination);
+      o.start(t);
+      o.stop(t + 0.1);
+    });
+  } catch (e) {
+    console.error("[BIR] blip failed", e);
+  }
+}
+
 function playTick() {
   if (tickFileOk === false) return beep();
   try {
@@ -143,7 +167,6 @@ function playTick() {
 // ------------------------------------------------------------------------- //
 
 let hold = null; // { start, ctrl, ticks, timer }
-let lastDebugButtons = null;
 
 function maxSeconds() {
   return S("buffer_minutes", 10) * 60;
@@ -204,19 +227,6 @@ function onControllerState(states) {
     const buttons = st.ulButtons;
     const ctrl = st.unControllerIndex !== undefined ? st.unControllerIndex : 0;
 
-    if (false) {
-      const key = String(toBig(buttons));
-      if (key !== lastDebugButtons) {
-        lastDebugButtons = key;
-        if (key !== "0") {
-          const on = [];
-          const b = toBig(buttons);
-          for (let i = 0; i < 64; i++) if ((b >> BigInt(i)) & 1n) on.push(i);
-          toast("Buttons", `bits: ${on.join(", ")}`, 1500);
-        }
-      }
-    }
-
     const down = hasBits(buttons, combo.bits);
     if (!hold && down) onComboDown(ctrl);
     else if (hold && hold.ctrl === ctrl && !down) onComboUp();
@@ -226,6 +236,101 @@ function onControllerState(states) {
 // ------------------------------------------------------------------------- //
 // Quick Access panel
 // ------------------------------------------------------------------------- //
+
+// Quick save: [ − ]  [ 0:30 ]  [ + ]. The arrows change the length in 30 s steps (up to the
+// buffer length; at either limit they blip instead of greying out); pressing the time saves
+// a clip that long, ending now.
+const QUICK_STEP = 30;
+
+function QuickSave({ s }) {
+  const st = s.settings;
+  const [local, setLocal] = useState(null); // updates at once; the setting is saved in the background
+  const max = Math.max(QUICK_STEP, (st.buffer_minutes || 10) * 60);
+  const secs = Math.min(max, Math.max(QUICK_STEP, local != null ? local : (st.quick_save_seconds || QUICK_STEP)));
+  const ready = s.status === "running" && !s.saving;
+  const cur = useRef(secs); // the value right now, for repeats that run between renders
+  cur.current = secs;
+  const persist = (v) => call("set_settings", { quick_save_seconds: v }).catch(() => {});
+  // One step; false at the limit (a low blip, nothing changes).
+  const step = (d, save) => {
+    const v = Math.min(max, Math.max(QUICK_STEP, cur.current + d));
+    if (v === cur.current) { blip([440, 330]); return false; }
+    cur.current = v;
+    setLocal(v);
+    if (save) persist(v);
+    return true;
+  };
+  const change = (d) => step(d, true);
+
+  // Hold − or + to keep stepping: after 0.4 s, a step every 0.15 s until let go or at the
+  // limit. Saved once, when the hold ends. A button (onButtonDown/Up) and touch both work.
+  const holdTimer = useRef(null);
+  const holding = useRef(false);
+  const noClickUntil = useRef(0); // the click that ends a hold isn't one more step
+  const stopHold = () => {
+    if (holdTimer.current) { clearTimeout(holdTimer.current); holdTimer.current = null; }
+    if (holding.current) { noClickUntil.current = Date.now() + 300; persist(cur.current); }
+    holding.current = false;
+  };
+  const startHold = (d) => {
+    stopHold();
+    noClickUntil.current = 0;
+    const started = Date.now();
+    const tick = () => {
+      holdTimer.current = null;
+      if (Date.now() - started > 60000) return stopHold();
+      holding.current = true;
+      if (!step(d, false)) return; // at the limit: stop repeating, keep holding state for the release
+      holdTimer.current = setTimeout(tick, 150);
+    };
+    holdTimer.current = setTimeout(tick, 400);
+  };
+  useEffect(() => () => stopHold(), []);
+  const OK_BUTTON = (DFL.GamepadButton && DFL.GamepadButton.OK) || 1;
+  const isOK = (e) => !(e && e.detail && e.detail.button !== undefined) || e.detail.button === OK_BUTTON;
+  const holdProps = (d) => ({
+    onClick: () => { if (Date.now() < noClickUntil.current) return; change(d); },
+    onButtonDown: (e) => { if (isOK(e)) startHold(d); },
+    onButtonUp: (e) => { if (isOK(e)) stopHold(); },
+    onPointerDown: () => startHold(d),
+    onPointerUp: stopHold,
+    onPointerLeave: stopHold,
+    onPointerCancel: stopHold,
+    onBlur: stopHold,
+  });
+  const save = async () => {
+    let appName = "";
+    try { appName = (Router.MainRunningApp && Router.MainRunningApp.display_name) || ""; } catch (e) { /* none */ }
+    const res = await call("save_clip", secs, appName, 0);
+    if (res && res.ok) {
+      let body = appName || PLUGIN_NAME;
+      if (res.short) body += " · that's everything in the buffer";
+      if (res.note) body += ` · ${res.note}`;
+      toast(`Saved ${res.label} clip`, body, 4000);
+    } else {
+      toast("Replay not saved", (res && res.error) || "Unknown error", 5000);
+    }
+  };
+  const side = { minWidth: 0, width: "52px", flex: "none", padding: "6px 0", fontSize: "20px", lineHeight: "22px" };
+  return h(Focusable, { style: { display: "flex", gap: "6px", width: "100%", marginTop: "10px" }, "flow-children": "horizontal" },
+    h(DialogButton, { style: side, ...holdProps(-QUICK_STEP) }, "−"),
+    h(DialogButton, {
+      style: { minWidth: 0, flex: 1, padding: "6px 0", fontSize: "18px", lineHeight: "22px", fontVariantNumeric: "tabular-nums" },
+      disabled: !ready,
+      onClick: save,
+    }, s.saving ? "Saving…" : clock(secs)),
+    h(DialogButton, { style: side, ...holdProps(QUICK_STEP) }, "+"),
+  );
+}
+
+// "SD card › Better Instant Replay" instead of /run/media/deck/<long card ID>/…
+function saveWhere(st, s) {
+  const cur = st.save_dir || "";
+  if (!cur) return s.default_save_dir.replace(/^\/home\/deck\//, "~/");
+  const loc = (s.save_locations || []).find((l) => l.path === cur);
+  const folder = cur.split("/").filter(Boolean).pop() || cur;
+  return loc && !loc.missing ? `${loc.label} › ${folder}` : `SD card not inserted › ${folder}`;
+}
 
 function micOptions(mics, current) {
   const list = (mics && mics.mics) || [];
@@ -238,28 +343,16 @@ function micOptions(mics, current) {
   return opts;
 }
 
-function Content() {
+// Live plugin state for a panel or page: follows the backend, polls every 2 s while shown.
+function usePluginState() {
   const [s, setS] = useState(state);
-  const [diag, setDiag] = useState("");
   const [busy, setBusy] = useState(false);
-  const [mics, setMics] = useState(null); // { mics: [{name, label}], default }
   const mounted = useRef(true);
-
-  const loadMics = async () => {
-    try {
-      const m = await call("list_mics");
-      if (mounted.current) setMics(m);
-    } catch (e) {
-      console.error("[BIR] list_mics failed", e);
-    }
-  };
-
   useEffect(() => {
     mounted.current = true;
     const l = (ns) => mounted.current && setS(ns);
     stateListeners.add(l);
     refreshState();
-    loadMics();
     const iv = setInterval(refreshState, 2000);
     return () => {
       mounted.current = false;
@@ -267,16 +360,21 @@ function Content() {
       clearInterval(iv);
     };
   }, []);
-
   const set = async (patch) => {
-    setBusy(true);
+    if (mounted.current) setBusy(true);
     try {
       setState(await call("set_settings", patch));
     } catch (e) {
       toast("Setting not saved", String(e));
     }
-    setBusy(false);
+    if (mounted.current) setBusy(false);
   };
+  return { s, set, busy, setBusy };
+}
+
+// The quick menu panel: only what's used while playing.
+function Content() {
+  const { s, set, busy, setBusy } = usePluginState();
 
   if (!s) {
     return h(PanelSection, null, h(PanelSectionRow, null, h("div", null, "Loading…")));
@@ -285,143 +383,252 @@ function Content() {
   const st = s.settings;
   const combo = COMBOS[st.combo] || COMBOS.steam_r1;
   let statusText;
-  if (s.status === "running") statusText = `On · ${fmt(s.buffered_seconds)} buffered`;
+  if (s.status === "running") statusText = `Recording · ${fmt(s.buffered_seconds)} buffered`;
   else if (s.status === "error") statusText = `Error: ${s.error}`;
+  else if (s.status === "waiting") statusText = s.error || "Waiting for Gaming Mode";
   else statusText = st.enabled ? "Starting…" : "Off";
 
   const row = (child) => h(PanelSectionRow, null, child);
+  const plain = { minWidth: 0, flex: 1, padding: "6px 0", lineHeight: "22px" };
+  // Plain full-width buttons, like the quick-save row (a ButtonItem lights up its whole row).
+  const wide = (label, onClick) => row(h(Focusable, { style: { display: "flex", width: "100%", marginTop: "6px" } },
+    h(DialogButton, { style: plain, onClick }, label)));
 
+  return h(PanelSection, { title: "Replay buffer" },
+    row(h(ToggleField, {
+      label: "Replay buffer",
+      description: statusText,
+      checked: !!st.enabled,
+      disabled: busy,
+      onChange: (v) => set({ enabled: v }),
+    })),
+    s.status === "error" && wide("Try again", async () => { setBusy(true); setState(await call("retry")); setBusy(false); }),
+    // The shortcut only needs explaining when it isn't working.
+    !s.buttons_ok && row(h(Field, {
+      label: `${combo.label} not detected`,
+      description: s.buttons,
+      focusable: false,
+    })),
+    row(h(QuickSave, { s })),
+    row(h(Focusable, { style: { display: "flex", gap: "6px", width: "100%", marginTop: "6px" }, "flow-children": "horizontal" },
+      h(DialogButton, { style: plain, onClick: () => navigate(CLIPS_ROUTE) }, "View clips"),
+      h(DialogButton, { style: plain, onClick: () => navigate(SETTINGS_ROUTE) }, "⚙ Settings"))),
+  );
+}
+
+// ------------------------------------------------------------------------- //
+// Settings page (full-screen route): Steam-style sidebar, one section per page
+// ------------------------------------------------------------------------- //
+
+function ShortcutSettings({ s, set }) {
+  const st = s.settings;
   return h(React.Fragment, null,
-    h(PanelSection, { title: "Replay buffer" },
-      row(h(ToggleField, {
-        label: "Replay buffer",
-        description: statusText,
-        checked: !!st.enabled,
-        disabled: busy,
-        onChange: (v) => set({ enabled: v }),
-      })),
-      s.status === "error" && row(h(ButtonItem, {
-        layout: "below",
-        onClick: async () => { setBusy(true); setState(await call("retry")); setBusy(false); },
-      }, "Try again")),
-      row(h(Field, {
-        label: `Hold ${combo.label}`,
-        description: s.buttons_ok
-          ? `1 sec = ${fmt(st.seconds_per_tick)} · max ${fmt(st.buffer_minutes * 60)}`
-          : `Buttons not detected: ${s.buttons}`,
-        focusable: false,
-      })),
-      row(h(ButtonItem, {
-        layout: "below",
-        disabled: s.status !== "running" || s.saving,
+    h(DropdownItem, {
+      label: "Button combo",
+      description: "Hold it in a game to save a replay. The longer you hold, the longer the clip.",
+      rgOptions: Object.entries(COMBOS).map(([k, c]) => ({ data: k, label: c.label })),
+      selectedOption: st.combo,
+      onChange: (o) => set({ combo: o.data }),
+    }),
+    h(DropdownItem, {
+      label: "1 second held =",
+      description: "How much replay each second of holding adds.",
+      rgOptions: PER_TICK_OPTIONS.map((v) => ({ data: v, label: fmt(v) })),
+      selectedOption: st.seconds_per_tick,
+      onChange: (o) => set({ seconds_per_tick: o.data }),
+    }),
+    h(ToggleField, {
+      label: "Tick sound",
+      description: "A tick for each second you hold, so you can count without looking.",
+      checked: !!st.tick_sound,
+      onChange: (v) => { set({ tick_sound: v }); if (v) playTick(); },
+    }),
+  );
+}
+
+function RecordingSettings({ s, set }) {
+  const st = s.settings;
+  return h(React.Fragment, null,
+    h(DropdownItem, {
+      label: "Save clips to",
+      description: saveWhere(st, s),
+      rgOptions: s.save_locations.map((l) => ({ data: l.path, label: l.label })),
+      selectedOption: st.save_dir || "",
+      onChange: (o) => set({ save_dir: o.data }),
+    }),
+    h(DropdownItem, {
+      label: "Longest replay",
+      description: st.buffer_minutes > 10 ? "Buffer on internal SSD" : "Buffer in RAM",
+      rgOptions: BUFFER_OPTIONS.map((v) => ({ data: v, label: `${v} min` })),
+      selectedOption: st.buffer_minutes,
+      onChange: (o) => set({ buffer_minutes: o.data }),
+    }),
+    h(DropdownItem, {
+      label: "Video quality",
+      description: "Higher looks better and makes bigger files.",
+      rgOptions: BITRATE_OPTIONS.map((v) => ({ data: v, label: `${v / 1000} Mbps` })),
+      selectedOption: st.video_bitrate_kbps,
+      onChange: (o) => set({ video_bitrate_kbps: o.data }),
+    }),
+  );
+}
+
+function AudioSettings({ s, set }) {
+  const st = s.settings;
+  const [mics, setMics] = useState(null); // { mics: [{name, label}], default }
+  const mounted = useRef(true);
+  const loadMics = async () => {
+    try {
+      const m = await call("list_mics");
+      if (mounted.current) setMics(m);
+    } catch (e) {
+      console.error("[BIR] list_mics failed", e);
+    }
+  };
+  useEffect(() => { mounted.current = true; loadMics(); return () => { mounted.current = false; }; }, []);
+  return h(React.Fragment, null,
+    h(ToggleField, {
+      label: "Game audio",
+      description: "Audio track 1",
+      checked: !!st.record_audio,
+      onChange: (v) => set({ record_audio: v }),
+    }),
+    h(ToggleField, {
+      label: "Microphone",
+      description: s.mic_note || (st.record_audio ? "Separate audio track 2" : "Separate audio track"),
+      checked: !!st.record_mic,
+      onChange: (v) => { set({ record_mic: v }); if (v) loadMics(); },
+    }),
+    st.record_mic && h(DropdownItem, {
+      label: "Mic",
+      rgOptions: micOptions(mics, st.mic_source),
+      selectedOption: st.mic_source || "",
+      onChange: (o) => set({ mic_source: o.data }),
+    }),
+  );
+}
+
+// Copies text to the clipboard: the async clipboard API, else a hidden text box and the
+// browser's copy command. Returns whether it worked.
+async function copyText(text, doc) {
+  try {
+    const nav = (doc && doc.defaultView && doc.defaultView.navigator) || navigator;
+    if (nav.clipboard && nav.clipboard.writeText) { await nav.clipboard.writeText(text); return true; }
+  } catch (e) { /* try the other way */ }
+  try {
+    const d = doc || document;
+    const ta = d.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    d.body.appendChild(ta);
+    ta.select();
+    const ok = d.execCommand("copy");
+    ta.remove();
+    return !!ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+const DIAG_TEXT = {
+  margin: "0", whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "12px", lineHeight: "1.4",
+  fontFamily: "monospace", userSelect: "text", WebkitUserSelect: "text", cursor: "text",
+};
+
+function TroubleshootingSettings({ s }) {
+  const [diag, setDiag] = useState("");
+  const diagEl = useRef(null);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const runDiag = async () => {
+    setDiag("Checking…");
+    let out;
+    try { out = await call("diagnostics"); } catch (e) { out = `Diagnostics failed: ${e}`; }
+    if (mounted.current) setDiag(out);
+  };
+  const download = async () => {
+    const res = await call("download_gstreamer");
+    setState(res);
+    const r = res && res.download_result;
+    if (r) toast(r.ok ? "Capture parts installed" : "Download failed", r.message, 5000);
+  };
+  return h(React.Fragment, null,
+    h(Field, { label: "Diagnostics", description: "Checks the capture engine, encoder, audio and storage." },
+      h(DialogButton, { style: { minWidth: "160px" }, onClick: runDiag }, "Run")),
+    h(Field, {
+      label: "Capture parts",
+      description: s.downloading
+        ? s.downloading
+        : s.last_download
+          ? `${s.last_download.ok ? "Installed" : "Download failed"}: ${s.last_download.message}`
+          : "Downloads the full GStreamer capture engine.",
+    },
+      h(DialogButton, { style: { minWidth: "160px" }, disabled: !!s.downloading, onClick: download },
+        s.downloading ? "Downloading…" : "Download")),
+    // The report: one block per section. Each block takes controller focus (up/down moves
+    // through them and scrolls the page; A copies that section), and the text can be
+    // selected with the touchscreen or trackpad.
+    diag && h(Field, {
+      label: "Report",
+      description: diag === "Checking…" ? "" : "Up/down moves through the sections, A copies one. The text can also be selected and copied by hand.",
+    },
+      diag !== "Checking…" && h(DialogButton, {
+        style: { minWidth: "160px" },
         onClick: async () => {
-          const res = await call("save_clip", 60, "", 0);
-          if (res && res.ok) toast(`Saved ${res.label} clip`, res.note || "Test clip saved");
-          else toast("Replay not saved", (res && res.error) || "Unknown error", 5000);
+          const ok = await copyText(diag, diagEl.current && diagEl.current.ownerDocument);
+          toast("Diagnostics", ok ? "Copied the whole report" : "Couldn't copy here: select the text instead", 3000);
         },
-      }, s.saving ? "Saving…" : "Save last minute")),
-      row(h(ButtonItem, {
-        layout: "below",
-        onClick: () => navigate(CLIPS_ROUTE),
-      }, "View clips")),
-    ),
-
-    h(PanelSection, { title: "Shortcut" },
-      row(h(DropdownItem, {
-        label: "Button combo",
-        rgOptions: Object.entries(COMBOS).map(([k, c]) => ({ data: k, label: c.label })),
-        selectedOption: st.combo,
-        onChange: (o) => set({ combo: o.data }),
-      })),
-      row(h(DropdownItem, {
-        label: "1 second held =",
-        rgOptions: PER_TICK_OPTIONS.map((v) => ({ data: v, label: fmt(v) })),
-        selectedOption: st.seconds_per_tick,
-        onChange: (o) => set({ seconds_per_tick: o.data }),
-      })),
-      row(h(ToggleField, {
-        label: "Tick sound",
-        checked: !!st.tick_sound,
-        onChange: (v) => { set({ tick_sound: v }); if (v) playTick(); },
-      })),
-    ),
-
-    h(PanelSection, { title: "Storage & quality" },
-      row(h(DropdownItem, {
-        label: "Save clips to",
-        description: (st.save_dir || s.default_save_dir).replace(/^\/home\/deck\//, "~/"),
-        rgOptions: s.save_locations.map((l) => ({ data: l.path, label: l.label })),
-        selectedOption: st.save_dir || "",
-        onChange: (o) => set({ save_dir: o.data }),
-      })),
-      row(h(DropdownItem, {
-        label: "Longest replay",
-        description: st.buffer_minutes > 10 ? "Buffer on internal SSD" : "Buffer in RAM",
-        rgOptions: BUFFER_OPTIONS.map((v) => ({ data: v, label: `${v} min` })),
-        selectedOption: st.buffer_minutes,
-        onChange: (o) => set({ buffer_minutes: o.data }),
-      })),
-      row(h(DropdownItem, {
-        label: "Video quality",
-        rgOptions: BITRATE_OPTIONS.map((v) => ({ data: v, label: `${v / 1000} Mbps` })),
-        selectedOption: st.video_bitrate_kbps,
-        onChange: (o) => set({ video_bitrate_kbps: o.data }),
-      })),
-    ),
-
-    h(PanelSection, { title: "Audio" },
-      row(h(ToggleField, {
-        label: "Game audio",
-        description: "Audio track 1",
-        checked: !!st.record_audio,
-        onChange: (v) => set({ record_audio: v }),
-      })),
-      row(h(ToggleField, {
-        label: "Microphone",
-        description: s.mic_note || (st.record_audio ? "Separate audio track 2" : "Separate audio track"),
-        checked: !!st.record_mic,
-        onChange: (v) => { set({ record_mic: v }); if (v) loadMics(); },
-      })),
-      st.record_mic && row(h(DropdownItem, {
-        label: "Mic",
-        rgOptions: micOptions(mics, st.mic_source),
-        selectedOption: st.mic_source || "",
-        onChange: (o) => set({ mic_source: o.data }),
-      })),
-    ),
-
-    h(PanelSection, { title: "Troubleshooting" },
-      row(h(ToggleField, {
-        label: "Show button codes",
-        description: "Toasts raw button numbers",
-        checked: !!st.debug_buttons,
-        onChange: (v) => set({ debug_buttons: v }),
-      })),
-      row(h(ButtonItem, {
-        layout: "below",
-        onClick: async () => { setDiag("Checking…"); setDiag(await call("diagnostics")); },
-      }, "Run diagnostics")),
-      row(h(ButtonItem, {
-        layout: "below",
-
-        disabled: !!s.downloading,
-        onClick: async () => {
-          const res = await call("download_gstreamer");
-          setState(res);
-          const r = res && res.download_result;
-          if (r) toast(r.ok ? "Capture parts installed" : "Download failed", r.message, 5000);
+      }, "Copy all")),
+    diag && h("div", { ref: diagEl, style: { display: "flex", flexDirection: "column", gap: "10px", margin: "8px 0 16px" } },
+      diag.split("\n\n").map((sec, i) => {
+        const [title, ...rest] = sec.split("\n");
+        return h(Focusable, {
+          key: i,
+          onActivate: async () => {
+            const ok = await copyText(sec, diagEl.current && diagEl.current.ownerDocument);
+            toast("Diagnostics", ok ? `Copied "${title}"` : "Couldn't copy here: select the text instead", 2500);
+          },
+          onOKActionDescription: "Copy section",
+          style: { background: "#1b1f26", borderRadius: "6px", padding: "10px 12px" },
         },
-      }, s.downloading ? "Downloading…" : "Download capture parts")),
-      s.downloading && row(h(Field, { label: "Downloading", description: s.downloading, focusable: false })),
-      !s.downloading && s.last_download && row(h(Field, {
-        label: s.last_download.ok ? "Capture parts installed" : "Download failed",
-        description: s.last_download.message,
-        focusable: false,
+          h("div", { style: { fontWeight: "bold", marginBottom: rest.length ? "6px" : 0, ...DIAG_TEXT, fontFamily: "inherit", fontSize: "14px" } }, title),
+          rest.length > 0 && h("pre", { style: DIAG_TEXT }, rest.join("\n")));
       })),
-      diag && row(h("pre", {
-        style: { whiteSpace: "pre-wrap", fontSize: "11px", lineHeight: "1.3", margin: 0, overflowX: "hidden" },
-      }, diag)),
-    ),
+  );
+}
+
+const SETTINGS_PAGES = [
+  ["Audio", AudioSettings],
+  ["Recording", RecordingSettings],
+  ["Shortcut", ShortcutSettings],
+  ["Troubleshooting", TroubleshootingSettings],
+];
+
+function SettingsPage() {
+  const { s, set } = usePluginState();
+  const [tab, setTab] = useState(0); // only used by the fallback layout
+  const frame = { marginTop: "40px", height: "calc(100% - 40px - 52px)", boxSizing: "border-box" };
+  if (!s) return h("div", { style: { ...frame, padding: "16px 28px" } }, "Loading…");
+
+  const page = (Comp) => h(Comp, { s, set });
+  if (DFL.SidebarNavigation) {
+    return h("div", { style: frame },
+      h(DFL.SidebarNavigation, {
+        title: "Settings",
+        showTitle: true,
+        pages: SETTINGS_PAGES.map(([title, Comp]) => ({ title, content: page(Comp) })),
+      }));
+  }
+  // Fallback if this Steam build's sidebar isn't available: tabs across the top.
+  return h("div", { style: { ...frame, overflowY: "auto", padding: "8px 28px 16px" } },
+    h(Focusable, { style: { display: "flex", gap: "6px", marginBottom: "12px" }, "flow-children": "horizontal", onCancel: navigateBack },
+      SETTINGS_PAGES.map(([title], i) => h(DialogButton, {
+        key: title,
+        style: { ...SMALL_BTN, color: i === tab ? "#fff" : "#8b929a" },
+        onClick: () => setTab(i),
+      }, title))),
+    page(SETTINGS_PAGES[tab][1]),
   );
 }
 
@@ -440,7 +647,7 @@ function navigate(path) {
     }
   } catch (e) {
     console.error("[BIR] navigate failed", e);
-    toast("Couldn't open Clips", String(e), 5000);
+    toast("Couldn't open that page", String(e), 5000);
   }
 }
 
@@ -458,30 +665,69 @@ function clock(seconds) {
 
 const q = (clip) => `p=${encodeURIComponent(clip.path)}`;
 
+// A confirm dialog whose OK runs only once: the dialog closes on the first press and
+// further presses are ignored (on the Deck it could stay open and accept several).
+function confirmOnce(props, action, children) {
+  let used = false;
+  let handle = null;
+  const close = () => { try { if (handle && handle.Close) handle.Close(); } catch (e) { /* already closed */ } };
+  handle = showModal(h(ConfirmModal, {
+    bDestructiveWarning: true,
+    ...props,
+    onOK: () => {
+      if (used) return;
+      used = true;
+      close();
+      action();
+    },
+  }, children));
+}
+
+// Rename box: the current name filled in; Steam's keyboard opens on the text field.
+// The box starts empty (long names are a chore to delete); OK on an empty box does nothing.
+function promptRename(clip, action) {
+  let value = "";
+  confirmOnce({
+    strTitle: "Rename clip",
+    strDescription: `Now: ${clip.name}
+
+New name (the .mp4 is added for you):`,
+    strOKButtonText: "Rename",
+    strCancelButtonText: "Cancel",
+    bDestructiveWarning: false,
+  }, () => { if (value.trim()) action(value); }, h(TextField, {
+    defaultValue: "",
+    onChange: (e) => { value = e.target.value; },
+  }));
+}
+
 function confirmDelete(clip, after) {
-  showModal(h(ConfirmModal, {
+  confirmOnce({
     strTitle: "Delete this clip?",
     strDescription: `${clip.name}\n\nThis can't be undone.`,
     strOKButtonText: "Delete",
     strCancelButtonText: "Cancel",
-    bDestructiveWarning: true,
-    onOK: async () => {
-      if (after && after.before) after.before();
-      const r = await call("delete_clip", clip.path);
-      if (r && r.ok) {
-        toast("Clip deleted", clip.name);
-        if (after && after.done) after.done();
-      } else {
-        toast("Clip not deleted", (r && r.error) || "Unknown error", 5000);
-      }
-    },
-  }));
+  }, async () => {
+    if (after && after.before) after.before();
+    let r;
+    try {
+      r = await call("delete_clip", clip.path);
+    } catch (e) {
+      r = { ok: false, error: String(e) };
+    }
+    if (r && r.ok) {
+      toast("Clip deleted", clip.name);
+      if (after && after.done) after.done();
+    } else {
+      toast("Clip not deleted", (r && r.error) || "Unknown error", 5000);
+    }
+  });
 }
 
 // Gaming Mode keeps Steam's top bar (~40px) and bottom button-hint bar (~50px)
 // on screen over full-screen pages, so the page leaves room for both.
 const CLIPS_CSS = `
-.bir-page { margin-top: 40px; height: calc(100% - 40px); overflow-y: auto; padding: 8px 28px 64px; box-sizing: border-box; }
+.bir-page { margin-top: 40px; height: calc(100% - 40px - 52px); overflow-y: auto; padding: 8px 28px 16px; box-sizing: border-box; }
 .bir-page.bir-playing { height: calc(100% - 40px - 52px); overflow: hidden; padding: 4px 20px 0; }
 .bir-head { display: flex; align-items: center; gap: 12px; margin: 4px 0 12px; }
 .bir-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px; }
@@ -493,28 +739,81 @@ const CLIPS_CSS = `
 .bir-meta { font-size: 12px; color: #8b929a; padding: 2px 8px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bir-player { display: flex; flex-direction: column; height: 100%; }
 .bir-video { width: 100%; flex: 1; min-height: 0; background: #000; }
-.bir-bar { height: 4px; background: #333; margin: 6px 0; flex: none; }
-.bir-bar > div { height: 100%; background: #1a9fff; }
-.bir-controls { display: flex; gap: 6px; width: 100%; flex: none; padding-bottom: 6px; }
-.bir-time { flex: 1; text-align: center; align-self: center; font-size: 13px; color: #b8bcbf; padding: 0 8px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bir-bar { position: relative; height: 4px; background: #333; margin: 6px 0; flex: none; }
+.bir-prog { height: 100%; background: #1a9fff; }
+.bir-bar.bir-trimbar { height: 10px; border-radius: 3px; background: #2a2f36; margin: 8px 0; }
+.bir-sel { position: absolute; top: 0; bottom: 0; background: rgba(26, 159, 255, .45); border-left: 3px solid #fff; border-right: 3px solid #fff; box-sizing: border-box; border-radius: 2px; }
+.bir-playhead { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; background: #ffc82c; }
+.bir-controls { display: flex; flex-direction: column; gap: 6px; width: 100%; flex: none; padding-bottom: 6px; }
+.bir-row { display: flex; gap: 6px; width: 100%; align-items: flex-end; }
+.bir-group { display: flex; flex-direction: column; gap: 3px; flex: none; }
+.bir-group > .bir-row { width: auto; }
+.bir-caption { font-size: 11px; color: #8b929a; text-align: center; white-space: nowrap; }
+.bir-spacer { flex: 1; }
+.bir-dock { display: contents; }
+.bir-player.bir-full { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 10000; background: #000; padding: 0; margin: 0; }
+.bir-full .bir-video { position: absolute; left: 0; right: 0; top: 0; bottom: 0; width: 100%; height: 100%; object-fit: contain; }
+.bir-full .bir-name { position: absolute; left: 0; right: 0; top: var(--bir-top, 0px); z-index: 1; padding: 10px 20px 28px !important; background: linear-gradient(rgba(0, 0, 0, .75), transparent); transition: opacity .25s, top .2s; }
+.bir-full .bir-dock { display: flex; flex-direction: column; position: absolute; left: 0; right: 0; bottom: var(--bir-bottom, 0px); z-index: 1; padding: 36px 20px 6px; background: linear-gradient(transparent, rgba(0, 0, 0, .85) 45%); transition: opacity .25s, bottom .2s; }
+.bir-full.bir-hide .bir-dock, .bir-full.bir-hide .bir-name { opacity: 0; pointer-events: none; }
+.bir-full.bir-hide { cursor: none; }
+.bir-selinfo { flex: none; font-size: 13px; color: #b8bcbf; padding: 0 0 2px; font-variant-numeric: tabular-nums; display: flex; gap: 14px; }
+.bir-selinfo .bir-dim { color: #6b727a; }
+.bir-time { flex: 1; text-align: center; align-self: flex-end; line-height: 34px; font-size: 13px; color: #b8bcbf; padding: 0 8px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 `;
 
 // Compact buttons: Steam's default DialogButton is too wide for a row of eight.
-// Each button is as wide as its label; ones whose label changes get a fixed width so the row never shifts.
-const SMALL_BTN = { minWidth: 0, width: "auto", flex: "none", padding: "6px 14px", fontSize: "14px", lineHeight: "22px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" };
+// Each button is as wide as its label; ones whose label changes get a fixed width so the row
+// doesn't shift. All may shrink a little, so a row never runs past the screen edge.
+const SMALL_BTN = { minWidth: 0, width: "auto", flex: "0 1 auto", padding: "6px 10px", fontSize: "14px", lineHeight: "22px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" };
 const btn = (props, label) => h(DialogButton, { ...props, style: { ...SMALL_BTN, ...(props.style || {}) } }, label);
 
+const favoriting = new Set(); // clip paths with a favorite change in flight (ignores double presses)
+
 async function toggleFavorite(clip) {
-  const r = await call("favorite_clip", clip.path, !clip.favorite);
+  if (favoriting.has(clip.path)) return null;
+  favoriting.add(clip.path);
+  let r;
+  try {
+    r = await call("favorite_clip", clip.path, !clip.favorite);
+  } catch (e) {
+    r = { ok: false, error: String(e) };
+  } finally {
+    favoriting.delete(clip.path);
+  }
   if (r && r.ok) {
-    toast(r.favorite ? "Added to Favorites" : "Removed from Favorites", r.name || clip.name, 2500);
+    blip(r.favorite ? [660, 990] : [990, 660]); // rising = favorited, falling = unfavorited
     return { ...clip, path: r.path, name: r.name || clip.name, favorite: r.favorite };
   }
-  toast("Favorite not changed", (r && r.error) || "Unknown error", 5000);
+  if (!(r && r.busy)) toast("Favorite not changed", (r && r.error) || "Unknown error", 5000); // busy = a repeat press
   return null;
 }
 
-function Player({ clip, base, onClose, onDeleted, onChanged }) {
+function clockTenths(seconds) {
+  seconds = Math.max(0, seconds || 0);
+  const m = Math.floor(seconds / 60);
+  const s = seconds - m * 60;
+  return `${m}:${s.toFixed(1).padStart(4, "0")}`;
+}
+
+const MIN_TRIM = 1; // shortest selection, seconds
+
+// A 24-unit icon in a box as tall as a line of button text.
+function SvgIcon({ d }) {
+  return h("span", { style: { display: "flex", height: "22px", alignItems: "center", justifyContent: "center" } },
+    h("svg", { viewBox: "0 0 24 24", width: "20", height: "20", fill: "currentColor" }, h("path", { d })));
+}
+const ICON_FULL = "M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z";
+const ICON_UNFULL = "M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z";
+
+function TrashIcon() {
+  // Same height as a line of button text (22px), so the button matches its neighbours.
+  return h("span", { style: { display: "flex", height: "22px", alignItems: "center", justifyContent: "center" } },
+    h("svg", { viewBox: "0 0 24 24", width: "18", height: "18", fill: "currentColor" },
+      h("path", { d: "M9 3h6l1 2h4v2H4V5h4l1-2zm-3 6h12l-1 12H7L6 9zm4 2v8h2v-8h-2zm4 0v8h2v-8h-2z" })));
+}
+
+function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
   const video = useRef(null);
   const mic = useRef(null);
   const closing = useRef(false);   // player is going away: errors from tearing down the audio are expected
@@ -528,8 +827,33 @@ function Player({ clip, base, onClose, onDeleted, onChanged }) {
   const [dur, setDur] = useState(clip.duration || 0);
   const [mode, setMode] = useState("game"); // "game" | "mic" | "both"
   const [err, setErr] = useState("");
+  // Trim mode: null, or { keys: keyframe times, start, end }. The start is always a keyframe.
+  const [trim, setTrim] = useState(null);
+  const [trimBusy, setTrimBusy] = useState(""); // "" | "Reading keyframes…" | "Saving…"
+  const [discard, setDiscard] = useState(false);
+  const [editing, setEditing] = useState(false); // Edit pane: rename, thumbnail, delete
+  const trimRef = useRef(null);
+  trimRef.current = trim;
+  const playSel = useRef(false); // "Play selection" is running: stop at the selection's end
+  // Skips happen while paused: Steam's player on the Deck can start the audio while the
+  // picture is still decoding after a skip, and the picture then stays behind. So a skip
+  // pauses, jumps, and resumes once the new frame is ready ("seeked").
+  const seekResume = useRef(false);
   const hasMic = (clip.audio_tracks || 0) > 1;
   const micUrl = () => `${base}/audio?${q(clip)}&t=1`;
+
+  // Full screen: the player covers the whole screen, with its controls on top of the video.
+  // They hide after 3 s of playing untouched; any button or a tap brings them back first.
+  const playerEl = useRef(null);
+  const [full, setFull] = useState(false);
+  const fullRef = useRef(false);
+  fullRef.current = full;
+  const [hidden, setHidden] = useState(false);
+  const hiddenRef = useRef(false);
+  hiddenRef.current = hidden;
+  const [inset, setInset] = useState(null); // { top, bottom } if Steam's bars stay on top of us
+  const hideTimer = useRef(null);
+  const wakeUntil = useRef(0); // the press that woke the controls doesn't also press a button
 
   // A real failure shows a toast. Errors while closing the player, or one-off
   // errors while a favorited clip is being moved, are retried once and otherwise ignored.
@@ -556,14 +880,30 @@ function Player({ clip, base, onClose, onDeleted, onChanged }) {
       const a = mic.current;
       if (!v) return;
       setTime(v.currentTime);
+      const t = trimRef.current;
+      if (playSel.current && t && v.currentTime >= t.end) {
+        playSel.current = false;
+        v.pause();
+        v.currentTime = t.end;
+      }
       if (!a) return;
-      if (mode === "game" || v.paused) {
+      // Video paused, seeking or still loading after a skip: the mic waits for it.
+      if (mode === "game" || v.paused || v.seeking || v.readyState < 3) {
         if (!a.paused) a.pause();
+        a.playbackRate = 1;
         return;
       }
-      if (Math.abs(a.currentTime - v.currentTime) > 0.25) a.currentTime = v.currentTime;
+      const drift = a.currentTime - v.currentTime;
+      if (Math.abs(drift) > 0.3) {          // far off: jump straight back
+        a.currentTime = v.currentTime;
+        a.playbackRate = 1;
+      } else if (Math.abs(drift) > 0.03) {  // a little off: catch up smoothly, no audible jump
+        a.playbackRate = drift > 0 ? 0.95 : 1.05;
+      } else {
+        a.playbackRate = 1;
+      }
       if (a.paused) a.play().catch(() => {});
-    }, 250);
+    }, 150);
     return () => clearInterval(iv);
   }, [mode]);
 
@@ -602,16 +942,294 @@ function Player({ clip, base, onClose, onDeleted, onChanged }) {
   }, []);
 
   const v = () => video.current;
-  const toggle = () => { const x = v(); if (!x) return; if (x.paused) x.play().catch(() => {}); else x.pause(); };
-  const seek = (d) => {
+  const toggle = () => {
     const x = v(); if (!x) return;
-    x.currentTime = Math.max(0, Math.min((x.duration || dur) - 0.1, x.currentTime + d));
-    if (mic.current) mic.current.currentTime = x.currentTime;
+    if (seekResume.current) { seekResume.current = false; setPaused(true); return; } // pause during a skip
+    if (x.paused) x.play().catch(() => {}); else x.pause();
   };
+  const seekTo = (t, resume) => {
+    const x = v(); if (!x) return;
+    t = Math.max(0, Math.min((x.duration || dur) - 0.1, t));
+    if (!x.paused || resume) seekResume.current = true;
+    if (!x.paused) x.pause();
+    x.currentTime = t;
+    if (mic.current) { mic.current.pause(); mic.current.currentTime = t; }
+  };
+  const seek = (d) => { const x = v(); if (x) seekTo(x.currentTime + d); }; // mid-skip, currentTime is the target
+
+  // Hold a skip button to scrub: after 0.4 s it keeps skipping every 0.2 s, in bigger steps
+  // the longer it's held (x1, then x2 after ~1.6 s, x4 after ~4 s), until it's let go.
+  // Works with the A button (onButtonDown/Up) and the touchscreen (pointer events).
+  const holdTimer = useRef(null);
+  const holding = useRef(false);
+  const noClickUntil = useRef(0); // the click that ends a hold isn't one more skip
+  const stopHold = () => {
+    if (holdTimer.current) { clearTimeout(holdTimer.current); holdTimer.current = null; }
+    if (holding.current) noClickUntil.current = Date.now() + 300;
+    holding.current = false;
+  };
+  const startHold = (d) => {
+    stopHold();
+    noClickUntil.current = 0;
+    const started = Date.now();
+    let n = 0;
+    const tick = () => {
+      if (Date.now() - started > 60000) return stopHold(); // never scrub forever if a release is missed
+      holding.current = true;
+      n += 1;
+      seek(d * (n < 8 ? 1 : n < 20 ? 2 : 4));
+      holdTimer.current = setTimeout(tick, 200);
+    };
+    holdTimer.current = setTimeout(tick, 400); // a quick tap never gets here
+  };
+  useEffect(() => () => stopHold(), []);
+  const OK_BUTTON = (DFL.GamepadButton && DFL.GamepadButton.OK) || 1;
+  const isOK = (e) => !(e && e.detail && e.detail.button !== undefined) || e.detail.button === OK_BUTTON;
+  const skipProps = (d) => ({
+    onClick: () => { if (Date.now() < noClickUntil.current) return; seek(d); },
+    onButtonDown: (e) => { if (isOK(e)) startHold(d); },
+    onButtonUp: (e) => { if (isOK(e)) stopHold(); },
+    onPointerDown: () => startHold(d),
+    onPointerUp: stopHold,
+    onPointerLeave: stopHold,
+    onPointerCancel: stopHold,
+    onBlur: stopHold,
+  });
+
+  const armHide = () => {
+    clearTimeout(hideTimer.current);
+    hideTimer.current = setTimeout(() => {
+      if (!fullRef.current) return;
+      const x = video.current;
+      if (!x || x.paused || holding.current || seekResume.current) return armHide(); // stay up while paused
+      setHidden(true);
+    }, 3000);
+  };
+  const show = () => {
+    if (hiddenRef.current) { hiddenRef.current = false; setHidden(false); }
+    if (fullRef.current) armHide();
+  };
+  // Every player button goes through this: while the controls are hidden, a press only
+  // brings them back.
+  const guard = (props) => {
+    const out = { ...props };
+    for (const k of ["onClick", "onButtonDown", "onPointerDown"]) {
+      const f = props[k];
+      if (!f) continue;
+      out[k] = (...a) => {
+        if (hiddenRef.current) {
+          if (k !== "onClick" && (k !== "onButtonDown" || isOK(a[0]))) wakeUntil.current = Date.now() + 1500;
+          show();
+          return undefined;
+        }
+        if (k === "onClick" && Date.now() < wakeUntil.current) { wakeUntil.current = 0; return undefined; }
+        show();
+        return f(...a);
+      };
+    }
+    return out;
+  };
+  const pbtn = (props, label) => btn(guard(props), label);
+
+  const enterFull = () => {
+    fullRef.current = true;
+    setInset(null);
+    setFull(true);
+    show();
+  };
+  const exitFull = () => {
+    clearTimeout(hideTimer.current);
+    fullRef.current = false;
+    hiddenRef.current = false;
+    setHidden(false);
+    setFull(false);
+  };
+  useEffect(() => () => clearTimeout(hideTimer.current), []);
+
+  // Place the full-screen player over the whole screen (an ancestor may offset "fixed"), then
+  // check whether Steam's top or bottom bar is still drawn over it; if so, keep clear of them.
+  // Measure Steam's screen window, the one the page is drawn in: this code runs in another,
+  // hidden window ("window" here), whose size is a small square.
+  useEffect(() => {
+    if (!full) return undefined;
+    const el = playerEl.current;
+    if (!el) return undefined;
+    const doc = el.ownerDocument || document;
+    const win = doc.defaultView || window;
+    const place = () => {
+      el.style.top = "0px";
+      el.style.left = "0px";
+      const r = el.getBoundingClientRect();
+      if (r.top || r.left) { el.style.top = `${-r.top}px`; el.style.left = `${-r.left}px`; }
+      el.style.width = `${win.innerWidth}px`;
+      el.style.height = `${win.innerHeight}px`;
+    };
+    // Steam's bottom bar comes and goes (it shows up for a moment, then slides away), so
+    // keep looking twice a second. A change is followed only once two looks in a row agree,
+    // so a bar that's still sliding in or out doesn't make the controls jump about.
+    let applied = "0,0";
+    let lastSeen = "";
+    const check = () => {
+      if (!fullRef.current || typeof doc.elementFromPoint !== "function") return;
+      const W = win.innerWidth, H = win.innerHeight;
+      const ours = (y) => { const e = doc.elementFromPoint(W / 2, y); return !!e && el.contains(e); };
+      const top = ours(16) ? 0 : 40;
+      const bottom = ours(H - 16) ? 0 : 52;
+      const seen = `${top},${bottom}`;
+      if (seen !== applied && seen === lastSeen) {
+        applied = seen;
+        setInset(top || bottom ? { top, bottom } : null);
+        console.log(`[BIR] full screen · Steam bars on top: ${top ? "top " : ""}${bottom ? "bottom" : ""}${top || bottom ? "" : "none"}`);
+      }
+      lastSeen = seen;
+    };
+    place();
+    const t1 = setTimeout(place, 400);
+    const iv = setInterval(check, 500);
+    const again = () => place();
+    win.addEventListener("resize", again);
+    return () => {
+      clearTimeout(t1);
+      clearInterval(iv);
+      win.removeEventListener("resize", again);
+      el.style.top = el.style.left = el.style.width = el.style.height = "";
+    };
+  }, [full]);
+
+  // Safety net: compare the frame on screen with the audio clock. If the picture stays
+  // more than a quarter second behind, jump to the current spot to line them up again.
+  const frameGen = useRef(0);
+  const lastFrameAt = useRef(0);
+  const watchFrames = () => {
+    const x = video.current;
+    if (!x || typeof x.requestVideoFrameCallback !== "function") return;
+    const gen = ++frameGen.current;
+    let behindSince = 0;
+    let lastFix = 0;
+    const cb = (now, meta) => {
+      if (gen !== frameGen.current || closing.current) return;
+      lastFrameAt.current = now;
+      const lag = x.currentTime - meta.mediaTime;
+      if (!x.paused && !x.seeking && !seekResume.current && lag > 0.25) {
+        if (!behindSince) behindSince = now;
+        else if (now - behindSince > 400 && now - lastFix > 3000) {
+          lastFix = now;
+          behindSince = 0;
+          console.log(`[BIR] picture ${lag.toFixed(2)}s behind audio, re-syncing`);
+          seekTo(x.currentTime, true);
+        }
+      } else {
+        behindSince = 0;
+      }
+      x.requestVideoFrameCallback(cb);
+    };
+    x.requestVideoFrameCallback(cb);
+  };
+  useEffect(() => {
+    watchFrames();
+    // Frame callbacks can stop after the source changes (favoriting moves the file): restart them.
+    const iv = setInterval(() => {
+      const x = video.current;
+      if (x && !x.paused && !x.seeking && performance.now() - lastFrameAt.current > 2000) watchFrames();
+    }, 2000);
+    return () => { frameGen.current++; clearInterval(iv); };
+  }, []);
+
+  // ----- Trim mode -----
+  const snap = (keys, t) => {           // keyframe at or before t
+    let k = keys[0] || 0;
+    for (const x of keys) { if (x <= t + 0.001) k = x; else break; }
+    return k;
+  };
+  const total = () => (v() && v().duration) || dur;
+
+  const enterTrim = async () => {
+    setTrimBusy("Reading keyframes…");
+    const r = await call("clip_keyframes", clip.path);
+    setTrimBusy("");
+    if (!r || !r.ok) { toast("Can't trim this clip", (r && r.error) || "Unknown error", 5000); return; }
+    setDiscard(false);
+    setTrim({ keys: r.keyframes, start: snap(r.keyframes, 0), end: total() });
+  };
+  const exitTrim = () => { playSel.current = false; setTrim(null); };
+
+  // ----- Edit mode -----
+  const enterEdit = () => setEditing(true);
+  const exitEdit = () => setEditing(false);
+  const setThumb = async (seconds) => {
+    let r;
+    try { r = await call("set_thumbnail", clip.path, seconds); } catch (e) { r = { ok: false, error: String(e) }; }
+    if (!r || !r.ok) { toast("Thumbnail not changed", (r && r.error) || "Unknown error", 5000); return; }
+    blip(seconds === null ? [990, 660] : [660, 990]);
+    onChanged({ ...clip, thumb: r.thumb });
+  };
+  const rename = () => promptRename(clip, async (name) => {
+    const x = v();
+    const at = x ? { t: x.currentTime, play: !x.paused } : null;
+    let r;
+    try { r = await call("rename_clip", clip.path, name); } catch (e) { r = { ok: false, error: String(e) }; }
+    if (!r || !r.ok) { if (!(r && r.busy)) toast("Not renamed", (r && r.error) || "Unknown error", 5000); return; }
+    blip([660, 990]);
+    if (r.path !== clip.path) resume.current = at; // the file moved: carry on from the same spot
+    onChanged({ ...clip, path: r.path, name: r.name });
+  });
+  const tooClose = () => toast("Trim", `The selection must be at least ${MIN_TRIM} s long`, 2500);
+
+  const startHere = () => {
+    const t = trim; const x = v(); if (!t || !x) return;
+    const s = snap(t.keys, x.currentTime);
+    if (s > t.end - MIN_TRIM) return tooClose();
+    setTrim({ ...t, start: s });
+  };
+  const endHere = () => {
+    const t = trim; const x = v(); if (!t || !x) return;
+    if (x.currentTime < t.start + MIN_TRIM) return tooClose();
+    setTrim({ ...t, end: Math.min(total(), x.currentTime) });
+  };
+  const playSelection = () => {
+    const t = trim; const x = v(); if (!t || !x) return;
+    playSel.current = true;
+    seekTo(t.start, true);
+  };
+  const saving = useRef(false); // one save at a time, whatever gets pressed
+  const doSave = async () => {
+    const t = trim; if (!t || saving.current) return;
+    saving.current = true;
+    const x = v();
+    if (x) x.pause();
+    playSel.current = false;
+    setTrimBusy("Saving…");
+    let r;
+    try {
+      r = await call("trim_clip", clip.path, t.start, t.end, discard);
+    } catch (e) {
+      r = { ok: false, error: String(e) };
+    }
+    saving.current = false;
+    setTrimBusy("");
+    if (!r || !r.ok) { toast("Trim not saved", (r && r.error) || "Unknown error", 5000); return; }
+    blip([660, 880, 1100]);
+    toast("Trim saved", `${clock(r.clip.duration)} · ${r.replaced ? "original replaced" : r.clip.name}`, 3500);
+    onOpen({ ...r.clip, location: clip.location });
+  };
+  const saveTrim = () => {
+    if (saving.current) return;
+    if (!discard) return doSave();
+    confirmOnce({
+      strTitle: "Replace the original?",
+      strDescription: `${clip.name}\n\nEverything outside the selection will be gone for good.`,
+      strOKButtonText: "Trim and replace",
+      strCancelButtonText: "Cancel",
+    }, doSave);
+  };
+  const pct = (t) => `${dur ? Math.max(0, Math.min(100, (t / dur) * 100)) : 0}%`;
+
   const nextMode = { game: "mic", mic: "both", both: "game" };
   const modeLabel = { game: "Game", mic: "Mic", both: "Both" };
 
-  return h("div", { className: "bir-player" },
+  const cls = "bir-player" + (full ? " bir-full" : "") + (full && hidden ? " bir-hide" : "");
+  const insetStyle = full && inset ? { "--bir-top": `${inset.top}px`, "--bir-bottom": `${inset.bottom}px` } : undefined;
+  return h("div", { className: cls, ref: playerEl, style: insetStyle },
     h("div", { className: "bir-name", style: { padding: "0 0 6px", flex: "none" } },
       clip.favorite && h("span", { className: "bir-star" }, "★ "), clip.name),
     h("video", {
@@ -621,7 +1239,22 @@ function Player({ clip, base, onClose, onDeleted, onChanged }) {
       autoPlay: true,
       preload: "auto",
       onPlay: () => setPaused(false),
-      onPause: () => setPaused(true),
+      onPause: () => { if (!seekResume.current) setPaused(true); },
+      onSeeked: (e) => {
+        if (seekResume.current && !e.target.seeking) {
+          seekResume.current = false;
+          e.target.play().catch(() => {});
+        }
+      },
+      onSeeking: () => { if (mic.current) mic.current.pause(); },
+      onWaiting: () => { if (mic.current) mic.current.pause(); },
+      onPlaying: (e) => {
+        const a = mic.current;
+        if (!a || mode === "game") return;
+        a.currentTime = e.target.currentTime;
+        a.playbackRate = 1;
+        a.play().catch(() => {});
+      },
       onTimeUpdate: (e) => { if (!resume.current) lastTime.current = e.target.currentTime; },
       onLoadedMetadata: (e) => {
         setDur(e.target.duration || clip.duration || 0);
@@ -639,36 +1272,84 @@ function Player({ clip, base, onClose, onDeleted, onChanged }) {
         const code = e.target.error ? e.target.error.code : "?";
         setErr(`Steam's player can't play this clip (error ${code}).`);
       },
+      // Full screen: tapping the picture shows or hides the controls.
+      onClick: () => { if (!fullRef.current) return; if (hiddenRef.current) show(); else { clearTimeout(hideTimer.current); setHidden(true); } },
     }),
+    // Everything under the video; in full screen it floats over the bottom of the picture.
+    h("div", { className: "bir-dock" },
     err && h("div", { style: { color: "#ff6b6b", fontSize: "13px", padding: "4px 0", flex: "none" } }, err),
-    h("div", { className: "bir-bar" }, h("div", { style: { width: `${dur ? Math.min(100, (time / dur) * 100) : 0}%` } })),
+    trim
+      ? h("div", { className: "bir-bar bir-trimbar" },
+          h("div", { className: "bir-sel", style: { left: pct(trim.start), width: `calc(${pct(trim.end)} - ${pct(trim.start)})` } }),
+          h("div", { className: "bir-playhead", style: { left: pct(time) } }))
+      : h("div", { className: "bir-bar" }, h("div", { className: "bir-prog", style: { width: pct(time) } })),
+    trim && h("div", { className: "bir-selinfo" },
+      h("span", null, `${clockTenths(trim.start)} – ${clockTenths(trim.end)}  (${clockTenths(trim.end - trim.start)})`),
+      h("span", { className: "bir-dim" }, "Set the start and end points, then save the trimmed clip.")),
     h(Focusable, {
       className: "bir-controls",
-      "flow-children": "horizontal",
-      onCancel: onClose,
-      onCancelActionDescription: "Back to clips",
+      "flow-children": "vertical",
+      onFocus: show, // moving around the controls keeps them up (and brings them back)
+      onCancel: () => (hiddenRef.current ? show() : full ? exitFull() : trim ? exitTrim() : editing ? exitEdit() : onClose()),
+      onCancelActionDescription: full ? "Exit full screen" : trim ? "Exit trim" : editing ? "Exit edit" : "Back to clips",
     },
-      btn({ onClick: toggle, autoFocus: true, style: { width: "112px" } }, paused ? "▶ Play" : "❚❚ Pause"),
-      btn({ onClick: () => seek(-10) }, "« 10s"),
-      btn({ onClick: () => seek(10) }, "10s »"),
+      // Row 1: playback, the same in both modes so the clip can be previewed while trimming.
+      h(Focusable, { className: "bir-row", "flow-children": "horizontal" },
+      pbtn({ onClick: () => { playSel.current = false; toggle(); }, autoFocus: true, style: { width: "100px" } }, paused ? "▶ Play" : "❚❚ Pause"),
+      trim && pbtn(skipProps(-15), "« 15s"),
+      pbtn(skipProps(-5), "« 5s"),
+      pbtn(skipProps(5), "5s »"),
+      trim && pbtn(skipProps(15), "15s »"),
       h("div", { className: "bir-time" }, `${clock(time)} / ${clock(dur)}`),
-      hasMic && btn({ onClick: () => setMode(nextMode[mode]), style: { width: "128px" } }, `Audio: ${modeLabel[mode]}`),
-      btn({
-        style: { width: "136px" },
+      hasMic && pbtn({ onClick: () => setMode(nextMode[mode]), style: { width: "116px" } }, `Audio: ${modeLabel[mode]}`),
+      pbtn({ onClick: () => (full ? exitFull() : enterFull()), style: { width: "44px", padding: "6px 0" } },
+        h(SvgIcon, { d: full ? ICON_UNFULL : ICON_FULL })),
+      !trim && !editing && !full && pbtn({
+        style: { width: "44px", padding: "6px 0", fontSize: "20px", color: clip.favorite ? "#ffc82c" : "#8b929a" },
         onClick: async () => {
           const x = v();
           const at = x ? { t: x.currentTime, play: !x.paused } : null;
           const c = await toggleFavorite(clip);
           if (c) { resume.current = at; onChanged(c); }
         },
-      }, clip.favorite ? "★ Unfavorite" : "☆ Favorite"),
-      btn({
+      }, "★"), // gold when it's a favorite, grey when not
+      trim && pbtn({ onClick: playSelection }, "▶ Play selection"),
+      !trim && !editing && !full && pbtn({
+        disabled: !!trimBusy,
+        onClick: enterTrim,
+      }, trimBusy ? "Loading…" : "✂ Trim"),
+      !trim && !editing && !full && pbtn({ onClick: enterEdit }, "✎ Edit"),
+      !trim && !editing && !full && pbtn({
         onClick: () => confirmDelete(clip, {
           before: () => { const x = v(); if (x) { x.pause(); x.removeAttribute("src"); x.load(); } },
           done: onDeleted,
         }),
-      }, "Delete"),
-      btn({ onClick: onClose }, "Close"),
+        style: { width: "44px", padding: "6px 0" },
+      }, h(TrashIcon, null)),
+      !trim && !editing && !full && pbtn({ onClick: onClose }, "Close"),
+      editing && pbtn({ onClick: rename }, "Rename"),
+      // "Thumbnail: …" sits right above the two buttons it's about.
+      editing && h("div", { className: "bir-group" },
+        h("div", { className: "bir-caption" },
+          clip.thumb != null ? `Thumbnail: frame at ${clockTenths(clip.thumb)}` : "Thumbnail: default"),
+        h("div", { className: "bir-row" },
+          pbtn({ onClick: () => { const x = v(); if (x) setThumb(x.currentTime); } }, "Set thumbnail"),
+          pbtn({ onClick: () => (clip.thumb == null ? blip([440, 330]) : setThumb(null)) }, "Reset"))),
+      editing && pbtn({ onClick: exitEdit }, "Exit"),
+      ),
+      // Row 2 (Trim mode): move the selection's edges, then save.
+      trim && h(Focusable, { className: "bir-row", "flow-children": "horizontal" },
+        pbtn({ onClick: startHere }, "Start: Set"),
+        pbtn({ onClick: endHere }, "End: Set"),
+        h("div", { className: "bir-spacer" }),
+        pbtn({
+          onClick: () => setDiscard(!discard),
+          style: { width: "150px", fontSize: "13px", color: discard ? "#ff8a80" : undefined },
+        }, `${discard ? "☑" : "☐"} Discard original`),
+        pbtn({ onClick: saveTrim, disabled: !!trimBusy, style: { width: "84px" } }, trimBusy === "Saving…" ? "Saving…" : "Save"),
+        pbtn({ onClick: exitTrim, disabled: trimBusy === "Saving…" }, "Exit"),
+      ),
+    ),
     ),
   );
 }
@@ -697,7 +1378,7 @@ function ClipsPage() {
   let body;
   if (error) body = h("div", null, `Couldn't list clips: ${error}`);
   else if (!data) body = h("div", null, "Loading clips…");
-  else if (!data.base) body = h("div", null, "The clip server isn't running. Run diagnostics in the plugin panel.");
+  else if (!data.base) body = h("div", null, "The clip server isn't running. Run diagnostics in Settings › Troubleshooting.");
   else if (playing) {
     body = h(Player, {
       key: playing.id,
@@ -706,10 +1387,11 @@ function ClipsPage() {
       onClose: () => { setPlaying(null); load(); },
       onDeleted: () => { setPlaying(null); load(); },
       onChanged: (c) => setPlaying({ clip: c, id: playing.id }),
+      onOpen: (c) => { setPlaying({ clip: c, id: ++openCount }); load(); },
     });
   } else if (!shown.length) {
     body = h("div", null, favsOnly
-      ? "No favorites yet. Press ☰ on a clip, or ☆ Favorite in the player."
+      ? "No favorites yet. Press ☰ on a clip, or the ★ in the player."
       : "No clips yet. Hold the shortcut in a game to save one.");
   } else {
     body = h(Focusable, { className: "bir-grid", onCancel: navigateBack, onCancelActionDescription: "Back" },
@@ -723,7 +1405,7 @@ function ClipsPage() {
         onOptionsButton: async () => { if (await toggleFavorite(c)) load(); },
         onOptionsActionDescription: c.favorite ? "Unfavorite" : "Favorite",
       },
-        h("img", { className: "bir-thumb", loading: "lazy", src: `${data.base}/thumb?${q(c)}` }),
+        h("img", { className: "bir-thumb", loading: "lazy", src: `${data.base}/thumb?${q(c)}&v=${c.thumb == null ? "d" : c.thumb}` }),
         h("div", { className: "bir-name" }, c.favorite && h("span", { className: "bir-star" }, "★ "), c.name),
         h("div", { className: "bir-meta" },
           [clock(c.duration), new Date(c.mtime * 1000).toLocaleString(), c.location,
@@ -737,7 +1419,8 @@ function ClipsPage() {
     !playing && h("div", { className: "bir-head" },
       h("div", { style: { fontSize: "24px", fontWeight: "bold" } }, "Clips"),
       data && data.clips && h("div", { style: { color: "#8b929a" } }, `${data.clips.length} saved · ${nFavs} ★`),
-      h(Focusable, { style: { marginLeft: "auto", display: "flex" } },
+      h(Focusable, { style: { marginLeft: "auto", display: "flex", gap: "6px" }, "flow-children": "horizontal" },
+        btn({ onClick: load }, "⟳ Refresh"),
         btn({ onClick: () => setFavsOnly(!favsOnly), style: { flex: "none", width: "190px" } },
           favsOnly ? "Showing: ★ Favorites" : "Showing: All clips"),
       ),
@@ -777,6 +1460,7 @@ export default function () {
   const statusListener = api.addEventListener("status", (s) => setState(s));
   try {
     api.routerHook.addRoute(CLIPS_ROUTE, ClipsPage, { exact: true });
+    api.routerHook.addRoute(SETTINGS_ROUTE, SettingsPage, { exact: true });
   } catch (e) {
     console.error("[BIR] addRoute failed", e);
   }
@@ -785,9 +1469,6 @@ export default function () {
   const comboListener = api.addEventListener("combo", (down) => {
     if (down && !hold) onComboDown(0);
     else if (!down && hold) onComboUp();
-  });
-  const buttonsListener = api.addEventListener("buttons", (bits) => {
-    toast("Buttons", `bits: ${bits.join(", ")}`, 1500);
   });
 
   // Older Steam builds still have this API; use it too if present.
@@ -809,9 +1490,9 @@ export default function () {
     onDismount() {
       try { registration && registration.unregister(); } catch (e) { /* ignore */ }
       try { api.routerHook.removeRoute(CLIPS_ROUTE); } catch (e) { /* ignore */ }
+      try { api.routerHook.removeRoute(SETTINGS_ROUTE); } catch (e) { /* ignore */ }
       api.removeEventListener("status", statusListener);
       api.removeEventListener("combo", comboListener);
-      api.removeEventListener("buttons", buttonsListener);
       if (hold) { clearInterval(hold.timer); hold = null; setHomeButtons(true); }
     },
   };

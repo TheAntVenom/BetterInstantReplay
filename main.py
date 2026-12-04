@@ -32,6 +32,15 @@ logger = decky.logger
 
 PLUGIN_SLUG = "better-instant-replay"
 SEGMENT_SECONDS = 2
+# Engine 2 stamps its audio this much later than it really is, and saving shifts it back.
+# ffmpeg keeps its outputs in step: when the video is more than ~0.1 s ahead of an audio
+# track it stops reading the video, and the screen grab drops the frames that pile up. Game
+# audio and the mic arrive in uneven bursts, so with both on that happened all the time
+# (20-45 fps, measured on a Deck). Stamped later, the audio is never behind the video.
+AUDIO_LEAD = 0.5
+# On a still screen gamescope sends a frame only every few seconds; the screen grab re-sends
+# the last picture this often instead, so the buffer keeps regular frames and keyframes.
+KEEPALIVE_MS = 100
 RAM_BUFFER_MAX_MINUTES = 10
 MAX_START_FAILURES = 6
 
@@ -47,7 +56,7 @@ DEFAULTS = {
     "record_audio": True,
     "record_mic": False,
     "mic_source": "",  # "" = default microphone, otherwise a PulseAudio/PipeWire source name
-    "debug_buttons": False,
+    "quick_save_seconds": 30,  # the panel's [ − 0:30 + ] quick-save length
 }
 
 # Settings that need the capture pipeline restarted when they change.
@@ -169,9 +178,19 @@ def removable_mounts() -> list[dict]:
                 if not mnt.startswith("/run/media/"):
                     continue
                 kind = "SD card" if "mmcblk" in dev else "Drive"
-                found.append({"label": f"{kind}: {Path(mnt).name}", "mount": mnt})
+                # A card with a name is mounted under it; one without, under its long ID.
+                # Show "SD card" or "SD card (NAME)", never the ID (diagnostics shows the path).
+                name = Path(mnt).name
+                is_id = re.fullmatch(r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}|[0-9A-Fa-f-]{16,}", name) is not None
+                found.append({"label": kind if is_id else f"{kind} ({name})", "mount": mnt})
     except Exception:
         logger.exception("Could not read /proc/mounts")
+    # Two unnamed cards / drives: number them so they can be told apart.
+    for lab in {m["label"] for m in found}:
+        same = [m for m in found if m["label"] == lab]
+        if len(same) > 1:
+            for n, m in enumerate(same, 1):
+                m["label"] = f"{lab} {n}"
     return found
 
 
@@ -615,8 +634,9 @@ def cached_name(path: Path, ext: str) -> str:
 
 
 class ClipServer:
-    def __init__(self, allowed_roots):
+    def __init__(self, allowed_roots, thumb_time=lambda clip: None):
         self.allowed_roots = allowed_roots  # callable -> list[Path]
+        self.thumb_time = thumb_time  # callable(clip) -> chosen thumbnail time in seconds, or None
         self.token = secrets.token_urlsafe(16)
         self.httpd: http.server.ThreadingHTTPServer | None = None
         self.gen_lock = threading.Semaphore(2)  # at most two ffmpeg jobs at once
@@ -722,6 +742,13 @@ class ClipServer:
             return out
 
     def make_thumb(self, clip: Path) -> Path | None:
+        t = self.thumb_time(clip)
+        if t is not None:  # a frame picked in the Edit pane
+            out = cache_dir("thumbs") / cached_name(clip, f".t{t:.2f}.jpg")
+            made = self.ffmpeg(["-ss", f"{t:.3f}", "-i", str(clip), "-frames:v", "1",
+                                "-vf", "scale=384:-2", "-q:v", "5", "-update", "1"], out, 30)
+            if made:
+                return made
         out = cache_dir("thumbs") / cached_name(clip, ".jpg")
         made = self.ffmpeg(["-ss", "1", "-i", str(clip), "-frames:v", "1",
                             "-vf", "scale=384:-2", "-q:v", "5", "-update", "1"], out, 30)
@@ -777,6 +804,106 @@ class ClipServer:
 # Plugin
 # --------------------------------------------------------------------------- #
 
+def cut_args(files: list[Path], lead: float, length: float, tracks: list[str], codec: str | None,
+             out: Path, start: tuple[float, list[float]] | None = None) -> list[str]:
+    """ffmpeg command that cuts the buffer files (oldest first) into the clip out."""
+    # The buffer files are pieces of one continuous recording, so they're read back to back
+    # as a single stream and keep their own timestamps. (Up to 0.5.0-b15 ffmpeg's concat list
+    # re-timed each file from its probed length, placing every file ~30-100 ms too early:
+    # the clip's timeline came out shorter than the sound in it, so the sound slowly fell
+    # behind in normal playback, ~2.5 s over 2.5 min of still screen.)
+    stream = "concat:" + "|".join(str(p) for p in files)
+    src = ["-probesize", "50M", "-analyzeduration", "30M", "-f", "mpegts"]
+    args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    if lead and start:
+        # The buffer's audio is stamped `lead` s late. Stamp the picture late by the same
+        # amount and start the clip at its first frame: everything before is dropped, so the
+        # MP4 needs no edit list. (Up to 0.5.0-b13 only the audio input seeked `lead` s in.
+        # A stream copy can't start mid-way, so ffmpeg kept 0.1-0.5 s of earlier audio and
+        # wrote "skip it" into the MP4. Steam's player follows that from the start but loses
+        # it after a skip, and the sound then ran that much late.)
+        # start = (first frame, [first audio packet, per track]) in stream time. Audio can
+        # only start on a packet (21 ms of sound), and decoders hold back one packet's worth
+        # at the start, so each track starts with the packet nearest to one packet before the
+        # frame: the sound is then within ±11 ms of the picture, the closest possible without
+        # an edit list. Each track has its own input so its packet can be placed exactly.
+        frame, packets = start
+        t0 = frame + lead
+        args += src + ["-itsoffset", f"{lead:.6f}", "-i", stream]
+        # The cut is half a millisecond before the first frame, so rounding never drops it.
+        # Each track's chosen packet is put 1 ms before the frame: it then starts just
+        # before the cut (a copy keeps the one packet that runs across the cut, so the
+        # packet before it, which ends there, is dropped) and is the track's first.
+        for at in packets:
+            args += src + ["-itsoffset", f"{t0 - 0.001 - at:.6f}", "-i", stream]
+        args += ["-ss", f"{max(0.0, t0 - 0.0005):.6f}", "-t", f"{length:.2f}"]
+    elif lead:
+        # Start unknown: cut at the lead and accept up to one audio packet (21 ms) early.
+        args += src + ["-itsoffset", f"{lead:.3f}", "-i", stream] + src + ["-i", stream]
+        args += ["-ss", f"{lead:.3f}", "-t", f"{length:.2f}"]
+    else:
+        args += src + ["-i", stream, "-t", f"{length:.2f}"]
+    # Map every stream so the mic track (audio 2) survives; ffmpeg keeps one audio by default.
+    args += ["-map", "0:v"]
+    if lead and start:
+        args += [x for i in range(len(start[1])) for x in ("-map", f"{i + 1}:a:{i}")]
+    else:
+        args += ["-map", "1:a?" if lead else "0:a?"]
+    args += ["-c", "copy"]
+    titles = {"game": "Game audio", "mic": "Microphone"}
+    for i, t in enumerate(tracks):
+        args += [f"-metadata:s:a:{i}", f"title={titles[t]}",
+                 f"-metadata:s:a:{i}", f"handler_name={titles[t]}",
+                 f"-disposition:a:{i}", "default" if i == 0 else "0"]
+    if codec == "aac":
+        args += ["-bsf:a", "aac_adtstoasc"]
+    if lead:
+        args += ["-use_editlist", "0"]
+    args += ["-movflags", "+faststart", str(out)]
+    return args
+
+
+def gamescope_running(proc_root: str = "/proc") -> bool:
+    """Gaming Mode's compositor. Its screen is what we record; Desktop Mode has none."""
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return True  # can't tell: try anyway
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc_root, name, "comm"), "rb") as fh:
+                if fh.read().startswith(b"gamescope"):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _capture_scan(proc_root: str = "/proc") -> list[int]:
+    """PIDs of capture processes writing our replay buffer (gst-launch or ffmpeg with our
+    seg_%05d.ts path), whoever started them: a capture that lost track of itself keeps
+    the GPU busy and writes into the buffer, so the clips stutter."""
+    found = []
+    me = os.getpid()
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return found
+    for name in entries:
+        if not name.isdigit() or int(name) == me:
+            continue
+        try:
+            with open(os.path.join(proc_root, name, "cmdline"), "rb") as fh:
+                cmd = fh.read()
+        except OSError:
+            continue
+        if PLUGIN_SLUG.encode() in cmd and b"seg_%05d.ts" in cmd:
+            found.append(int(name))
+    return found
+
+
 class Plugin:
     settings: dict = dict(DEFAULTS)
     proc: asyncio.subprocess.Process | None = None
@@ -787,16 +914,21 @@ class Plugin:
     status: str = "stopped"
     error: str = ""
     started_at: float = 0.0
+    capture_lock: asyncio.Lock | None = None  # one start / stop at a time
+    strays_stopped: int = 0  # leftover captures stopped since the plugin started
     buffer_dir: Path | None = None
     saving: bool = False
     watchdog_task: asyncio.Task | None = None
     probe_report: list[str] = []
     engine_desc: str = ""
     audio_codec: str | None = None
+    audio_lead: float = 0.0  # seconds the buffer's audio is stamped late (see AUDIO_LEAD)
     audio_tracks: list[str] = []  # audio tracks in the buffer, in order: "game", "mic"
     mic_note: str = ""
     clip_server: "ClipServer | None" = None
     probe_cache: dict = {}  # clip path -> (cache_key, {"duration", "audio_tracks"})
+    busy_clips: set = set()  # clips being trimmed / deleted / moved right now
+    thumb_times: dict | None = None  # clip path -> chosen thumbnail time (thumbnails.json)
     download_msg: str = ""
     last_download: dict | None = None
     reader: ButtonReader | None = None
@@ -874,6 +1006,12 @@ class Plugin:
                 options.append((f"{label} / vaapih264enc", "vaapipostproc", "vaapih264enc"))
             if not options:
                 missing.append("vah264enc (hardware encoder)")
+                # Why: the va plugin's own report, plus its warnings (driver / device errors).
+                rc, out = await run_cmd(["gst-inspect-1.0", "va"], {**env, "GST_DEBUG": "va*:2,GST_PLUGIN_LOADING:2"},
+                                        timeout=30)
+                keep = [l.strip() for l in out.splitlines()
+                        if re.search(r"Filename|features|Could not|No such|rror|WARN|vah264|vapostproc|libva", l)]
+                report.append(f"[{label}]   va plugin: " + (" | ".join(keep)[:500] or f"no output (rc {rc})"))
             if missing:
                 report.append(f"[{label}] all-GStreamer: missing {', '.join(missing)}")
             else:
@@ -895,7 +1033,8 @@ class Plugin:
 
             # Engine 2: GStreamer only grabs the screen, ffmpeg encodes.
             if ff_vaapi and await self._has_element("videoconvert", env) and await self._has_element("fdsink", env):
-                fe = Engine(f"{label} capture + ffmpeg", env, "", ["hwupload", "swconvert"], kind="ffmpeg")
+                fe = Engine(f"{label} capture + ffmpeg", env, "", ["hwupload", "hwupload_basic", "swconvert"],
+                            kind="ffmpeg")
                 fe.audio_encoder, fe.audio_codec = ("aac", "aac") if ff_pulse else (None, None)
                 ffmpeg_engines.append(fe)
                 report.append(f"[{label}] capture + ffmpeg h264_vaapi: OK")
@@ -940,8 +1079,64 @@ class Plugin:
             return Path("/dev/shm") / PLUGIN_SLUG
         return Path(deck_home()) / ".cache" / PLUGIN_SLUG / "buffer"
 
+    # Starting takes a moment (measuring the screen, finding the mic). Without the lock, the
+    # watchdog could start a second capture meanwhile; only one would be tracked, and the
+    # other kept running for good, fighting the first for the GPU and the buffer.
+    def _lock(self) -> asyncio.Lock:
+        if Plugin.capture_lock is None:
+            Plugin.capture_lock = asyncio.Lock()
+        return Plugin.capture_lock
+
     async def _start(self):
+        async with self._lock():
+            await self._start_now()
+
+    async def _kill_strays(self) -> int:
+        """Stop every capture of ours except the one we're tracking. Returns how many."""
+        keep = Plugin.proc.pid if Plugin.proc and Plugin.proc.returncode is None else None
+        groups = set()
+        for pid in _capture_scan():
+            try:
+                pg = os.getpgid(pid)
+            except OSError:
+                continue
+            if pg == keep or pid == keep:
+                continue
+            if pg <= 1 or pg == os.getpgrp():
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                continue
+            groups.add(pg)
+        for pg in groups:
+            try:
+                os.killpg(pg, signal.SIGTERM)
+            except OSError:
+                pass
+        if groups:
+            await asyncio.sleep(1.0)
+            for pg in groups:
+                try:
+                    os.killpg(pg, signal.SIGKILL)
+                except OSError:
+                    pass
+            Plugin.strays_stopped += len(groups)
+            logger.warning(f"Stopped {len(groups)} leftover capture(s): {sorted(groups)}")
+        return len(groups)
+
+    async def _start_now(self):
         if Plugin.proc and Plugin.proc.returncode is None:
+            return
+        if not Plugin.settings.get("enabled", True):
+            return  # turned off while this start was waiting its turn
+        await self._kill_strays()
+        if not gamescope_running():
+            # Desktop Mode: nothing to record. The watchdog checks again every few seconds
+            # and starts recording once Gaming Mode is back.
+            if Plugin.status != "waiting":
+                Plugin.status, Plugin.error = "waiting", "Recording works in Gaming Mode only"
+                await self._emit_status()
             return
         variants = self._variants()
         if not variants:
@@ -972,7 +1167,7 @@ class Plugin:
             return
 
         pipeline = (
-            f"pipewiresrc do-timestamp=true ! queue max-size-buffers=8 leaky=downstream ! "
+            f"pipewiresrc do-timestamp=true keepalive-time={KEEPALIVE_MS} ! queue max-size-buffers=8 leaky=downstream ! "
             f"{engine.postproc} ! {enc} ! h264parse config-interval=-1 ! queue ! "
             f"splitmuxsink name=mux muxer=mpegtsmux send-keyframe-requests=true "
             f"max-size-time={seg_ns} max-files={max_files} location={bdir}/seg_%05d.ts"
@@ -1012,6 +1207,7 @@ class Plugin:
         Plugin.engine = engine
         tracks = (["game"] if use_audio else []) + (["mic"] if mic else [])
         Plugin.audio_tracks = tracks
+        Plugin.audio_lead = 0.0
         Plugin.engine_desc = (f"{engine.name} ({enc.split()[0]}, "
                               f"{engine.audio_codec + ' ' + '+'.join(tracks) if tracks else 'no audio'})")
         Plugin.audio_codec = engine.audio_codec if tracks else None
@@ -1036,9 +1232,26 @@ class Plugin:
         w, h = await self._screen_caps(engine.env)
         kbps = int(Plugin.settings.get("video_bitrate_kbps", 8000))
         use_audio = bool(Plugin.settings.get("record_audio", True)) and engine.audio_encoder
-        vf = "hwupload,scale_vaapi=format=nv12" if variant == "hwupload" else "format=nv12,hwupload"
+        # Frame timing: ffmpeg can only stamp raw frames with the time it reads them from the
+        # pipe, and they arrive in bunches (several with the same time, then a gap), which
+        # plays back choppy. Re-space them at the running average frame rate, never more than
+        # 0.1 s behind or 0.05 s ahead of arrival, so they stay locked to real time (and the
+        # audio) while bunches get spread back out. Adapts to 60 / 40 / 30 fps by itself.
+        # (at least 2 ms apart, or the 90 kHz recording clock rounds two frames together)
+        dejitter = ("setpts='if(eq(N,0),PTS,max(PREV_OUTPTS+0.002/TB,"
+                    "clip(PREV_OUTPTS+(PTS-STARTPTS)/N,PTS-0.1/TB,PTS+0.05/TB)))'")
+        # Colour: the screen is full-range RGB; convert to standard video colour (BT.709,
+        # limited range) and label it so, instead of leaving the RGB labels on YUV video.
+        bt709 = "out_color_matrix=bt709:out_range=tv"
+        label = "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
+        vf = {
+            "hwupload": f"{dejitter},hwupload,scale_vaapi=format=nv12:{bt709}"
+                        f":out_color_primaries=bt709:out_color_transfer=bt709,{label}",
+            "hwupload_basic": f"{dejitter},hwupload,scale_vaapi=format=nv12,{label}",  # older ffmpeg
+            "swconvert": f"{dejitter},scale={bt709},format=nv12,{label},hwupload",
+        }.get(variant, f"{dejitter},hwupload,scale_vaapi=format=nv12,{label}")
         gst = (
-            "gst-launch-1.0 -q pipewiresrc do-timestamp=true ! videoconvert ! "
+            f"gst-launch-1.0 -q pipewiresrc do-timestamp=true keepalive-time={KEEPALIVE_MS} ! videoconvert ! "
             f"video/x-raw,format=BGRx,width={w},height={h} ! "
             "queue max-size-buffers=4 leaky=downstream ! fdsink fd=1 sync=false"
         )
@@ -1046,23 +1259,35 @@ class Plugin:
             "ffmpeg", "-hide_banner", "-loglevel", "warning",
             "-vaapi_device", "/dev/dri/renderD128",
             "-thread_queue_size", "64", "-use_wallclock_as_timestamps", "1",
+            # Nominal rate for the encoder's bit budget (without it ffmpeg assumes 25 fps and
+            # clips come out ~2.4x the chosen bitrate). Real timing still comes from the clock.
+            "-framerate", "60",
             "-f", "rawvideo", "-pix_fmt", "bgr0", "-video_size", f"{w}x{h}", "-i", "pipe:0",
         ]
         mic = await self._mic_device() if engine.audio_encoder else None
         audio_maps = []  # game audio first, then the mic, each its own track
+        # Audio keeps PulseAudio's own timestamps (clock time minus the audio delay, run
+        # through a smoothing filter: even, and they don't drift), stamped AUDIO_LEAD late so
+        # ffmpeg never holds the video back for it. (Arrival-time stamps plus aresample
+        # stretching, tried in b6-b9, made the pitch wobble.)
+        pulse_in = ["-thread_queue_size", "1024", "-itsoffset", str(AUDIO_LEAD), "-f", "pulse", "-i"]
         if use_audio:
             monitor = await self._audio_monitor(engine.env)
-            ff += ["-thread_queue_size", "1024", "-f", "pulse", "-i", monitor]
+            ff += pulse_in + [monitor]
             audio_maps.append(f"{len(audio_maps) + 1}:a")
         if mic:
-            ff += ["-thread_queue_size", "1024", "-f", "pulse", "-i", mic]
+            ff += pulse_in + [mic]
             audio_maps.append(f"{len(audio_maps) + 1}:a")
         ff += [
             "-map", "0:v",
             "-vf", vf, "-c:v", "h264_vaapi", "-b:v", f"{kbps}k", "-maxrate", f"{kbps}k",
             "-g", "120", "-bf", "0",
-            "-force_key_frames", f"expr:gte(t,n_forced*{SEGMENT_SECONDS})",
+            "-force_key_frames", f"expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+{SEGMENT_SECONDS}))",
             "-fps_mode", "passthrough",
+            # Fine encoder clock: otherwise timestamps are rounded to the input's nominal rate
+            # (25 fps for a raw pipe), which lands neighbouring frames on the same tick.
+            "-enc_time_base:v", "1:90000",
+            "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
         ]
         for m in audio_maps:
             ff += ["-map", m]
@@ -1072,7 +1297,12 @@ class Plugin:
             "-f", "segment", "-segment_time", str(SEGMENT_SECONDS), "-segment_format", "mpegts",
             "-segment_wrap", str(max_files), f"{bdir}/seg_%05d.ts",
         ]
-        cmd = f"{gst} | exec {' '.join(shlex.quote(a) for a in ff)}"
+        # If the picture stops (leaving Gaming Mode ends gamescope's screen), stop ffmpeg
+        # too, so the watchdog restarts capture instead of recording sound alone. "kill 0"
+        # ends this capture's own process group (it runs in a session of its own), ffmpeg
+        # included. Not ffmpeg's -shortest: that holds back everything while the screen is
+        # still and no frames come.
+        cmd = f"{{ {gst}; kill -TERM 0; }} | exec {' '.join(shlex.quote(a) for a in ff)}"
         logger.info(f"Starting capture [{engine.name} / {variant}]: {cmd}")
         try:
             log = open(child_log_file(), "ab")
@@ -1092,11 +1322,16 @@ class Plugin:
         Plugin.audio_tracks = tracks
         Plugin.engine_desc = f"{engine.name} ({w}x{h}, {variant}, {'aac ' + '+'.join(tracks) if tracks else 'no audio'})"
         Plugin.audio_codec = "aac" if tracks else None
+        Plugin.audio_lead = AUDIO_LEAD if tracks else 0.0
         Plugin.started_at = time.time()
         Plugin.status, Plugin.error = "running", ""
         await self._emit_status()
 
     async def _stop(self):
+        async with self._lock():
+            await self._stop_now()
+
+    async def _stop_now(self):
         proc = Plugin.proc
         Plugin.proc = None
         if proc and proc.returncode is None:
@@ -1108,14 +1343,16 @@ class Plugin:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except Exception:
                     pass
+        await self._kill_strays()
         Plugin.status = "stopped"
         await self._emit_status()
 
     async def _restart(self):
-        await self._stop()
-        Plugin.failures = 0
-        if Plugin.settings.get("enabled", True):
-            await self._start()
+        async with self._lock():
+            await self._stop_now()
+            Plugin.failures = 0
+            if Plugin.settings.get("enabled", True):
+                await self._start_now()
 
     async def _watchdog(self):
         while True:
@@ -1159,9 +1396,6 @@ class Plugin:
         if down != Plugin.combo_down:
             Plugin.combo_down = down
             asyncio.ensure_future(decky.emit("combo", down))
-        if Plugin.settings.get("debug_buttons") and buttons:
-            on = [i for i in range(64) if (buttons >> i) & 1]
-            asyncio.ensure_future(decky.emit("buttons", on))
 
     async def _emit_status(self):
         try:
@@ -1175,10 +1409,11 @@ class Plugin:
         if not Plugin.buffer_dir:
             return []
         segs = []
+        since = Plugin.started_at - 2  # files from before this capture started aren't its own
         for p in Plugin.buffer_dir.glob("seg_*.ts"):
             try:
                 st = p.stat()
-                if st.st_size > 0:
+                if st.st_size > 0 and st.st_mtime >= since:
                     segs.append((st.st_mtime, p))
             except FileNotFoundError:
                 pass
@@ -1218,6 +1453,30 @@ class Plugin:
             return Path(default_save_dir()), "Save folder not writable, saved to internal storage"
         return Path(default_save_dir()), ""
 
+    async def _start_points(self, first: Path, lead: float) -> tuple[float, list[float]] | None:
+        """Where the first buffer file's first frame is, and per audio track the packet to
+        start that track with (see cut_args; stamps are `lead` late), in seconds from the start
+        of the file as ffmpeg counts when reading it. None if it can't be read."""
+        rc, out = await run_cmd(["ffprobe", "-v", "quiet", "-probesize", "50M", "-analyzeduration", "30M",
+                                 "-show_entries", "format=start_time:stream=index,codec_type",
+                                 "-show_entries", "packet=stream_index,pts_time",
+                                 "-read_intervals", f"%+{lead + 1.5:.1f}", "-of", "json", str(first)],
+                                clean_env(), timeout=30)
+        try:
+            j = json.loads(out)
+            base = float(j["format"]["start_time"])
+            kinds = {st["index"]: st["codec_type"] for st in j["streams"]}
+            audio = sorted(i for i, k in kinds.items() if k == "audio")
+            pk = [(p["stream_index"], float(p["pts_time"]) - base) for p in j["packets"] if "pts_time" in p]
+            frame = min(t for i, t in pk if kinds.get(i) == "video")
+            want = frame + lead - 1024 / 48000  # one AAC packet before the frame
+            packets = [min((t for i, t in pk if i == a), key=lambda t: abs(t - want)) for a in audio]
+            if len(packets) != len(audio) or not 0 <= frame < 2 or any(abs(t - want) > 0.05 for t in packets):
+                return None
+            return frame, packets
+        except Exception:
+            return None
+
     async def save_clip(self, seconds: float = 60, app_name: str = "", end_offset: float = 0):
         """Save the last `seconds` of the buffer, ending `end_offset` seconds ago.
 
@@ -1229,20 +1488,27 @@ class Plugin:
         if Plugin.status != "running":
             return {"ok": False, "error": Plugin.error or "Replay buffer is not running"}
         Plugin.saving = True
-        list_file = None
         try:
             seconds = max(1.0, float(seconds))
             end_offset = max(0.0, float(end_offset))
             # The clip is the wall-clock window [press - seconds, press].
             end_t = time.time() - end_offset
             start_t = end_t - seconds
-            timed = [t for t in self._timed_segments() if t[1] > start_t and t[0] < end_t]
+            lead = Plugin.audio_lead if Plugin.audio_codec else 0.0
+            if lead:
+                # The last moments' audio is written into the buffer `lead` seconds late
+                # (with the video it's interleaved with): wait for it before cutting.
+                await asyncio.sleep(max(0.0, end_t + lead + 1.0 - time.time()))
+            timed = [t for t in self._timed_segments() if t[1] > start_t and t[0] < end_t + lead]
             if not timed:
                 return {"ok": False, "error": "Replay buffer is empty, try again in a few seconds"}
             chosen = [p for _, _, p in timed]
-            clip_start = max(start_t, timed[0][0])
-            skip = max(0.0, clip_start - timed[0][0])   # trim the front of the first segment
-            length = max(1.0, end_t - clip_start)       # and cut the tail at the press
+            # The clip starts where its first buffer file starts: always a keyframe, so the
+            # picture and the sound start together. (Cutting mid-file made the video begin at
+            # the next keyframe, up to 2 s after the sound, and Steam's player then showed
+            # picture and sound out of step after every seek.) Up to 2 s longer than asked.
+            clip_start = timed[0][0]
+            length = max(1.0, end_t - clip_start)       # cut the tail at the press
             short = timed[0][0] > start_t + 1.5         # buffer didn't reach back far enough
 
             out_dir, note = self._resolve_save_dir()
@@ -1251,24 +1517,16 @@ class Plugin:
             label = fmt_duration(length).replace(":", "m") + "s"
             out = out_dir / f"{safe_filename(app_name)} {stamp} ({label}).mp4"
 
-            list_file = Plugin.buffer_dir / f"concat-{os.getpid()}.txt"
-            list_file.write_text("".join(f"file '{p}'\n" for p in chosen), encoding="utf-8")
-            args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                    "-f", "concat", "-safe", "0"]
-            if skip > 0.5:
-                args += ["-ss", f"{skip:.2f}"]
-            # Map every stream so the mic track (audio 2) survives; ffmpeg keeps one audio by default.
-            args += ["-i", str(list_file), "-t", f"{length:.2f}", "-map", "0:v", "-map", "0:a?", "-c", "copy"]
-            titles = {"game": "Game audio", "mic": "Microphone"}
-            for i, t in enumerate(Plugin.audio_tracks):
-                args += [f"-metadata:s:a:{i}", f"title={titles[t]}",
-                         f"-metadata:s:a:{i}", f"handler_name={titles[t]}",
-                         f"-disposition:a:{i}", "default" if i == 0 else "0"]
-            if Plugin.audio_codec == "aac":
-                args += ["-bsf:a", "aac_adtstoasc"]
-            args += ["-movflags", "+faststart", str(out)]
+            start = await self._start_points(chosen[0], lead) if lead else None
+            if lead and start is None:
+                logger.warning(f"Couldn't read where {chosen[0].name} starts; the sound may be up to 21 ms early")
+            args = cut_args(chosen, lead, length, Plugin.audio_tracks, Plugin.audio_codec, out, start)
             rc, log = await run_cmd(args, clean_env(), timeout=300)
-            if rc != 0 or not out.exists():
+            if rc != 0 or not out.exists() or out.stat().st_size == 0:
+                try:
+                    out.unlink()
+                except FileNotFoundError:
+                    pass
                 logger.error(f"ffmpeg failed ({rc}): {log}")
                 return {"ok": False, "error": f"ffmpeg failed: {log.strip()[-200:]}"}
 
@@ -1289,11 +1547,6 @@ class Plugin:
             return {"ok": False, "error": str(e)}
         finally:
             Plugin.saving = False
-            if list_file:
-                try:
-                    list_file.unlink()
-                except Exception:
-                    pass
 
     # ----------------------------- frontend API ------------------------- #
 
@@ -1305,7 +1558,7 @@ class Plugin:
             locations.append({"label": m["label"], "path": str(Path(m["mount"]) / "Better Instant Replay")})
         current = Plugin.settings.get("save_dir") or ""
         if current and not any(l["path"] == current for l in locations):
-            locations.append({"label": f"(not mounted) {current}", "path": current})
+            locations.append({"label": "SD card (not inserted)", "path": current, "missing": True})
         return {
             "settings": Plugin.settings,
             "status": Plugin.status,
@@ -1339,6 +1592,109 @@ class Plugin:
                 out.append(r)
         return out
 
+    # Chosen thumbnail frames: {clip path: seconds} in the plugin's settings folder.
+    # Moves done by the plugin (favorite, rename, trim) carry the entry along; a file
+    # moved by hand just falls back to the default frame.
+
+    def _thumbs(self) -> dict:
+        if Plugin.thumb_times is None:
+            try:
+                Plugin.thumb_times = json.loads((Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "thumbnails.json")
+                                                .read_text(encoding="utf-8"))
+            except Exception:
+                Plugin.thumb_times = {}
+        return Plugin.thumb_times
+
+    def _save_thumbs(self):
+        try:
+            f = Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "thumbnails.json"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            # Forget clips deleted by hand, but keep entries whose folder is missing
+            # (an SD card that isn't inserted right now).
+            Plugin.thumb_times = {k: v for k, v in self._thumbs().items()
+                                  if os.path.isfile(k) or not os.path.isdir(os.path.dirname(k))}
+            f.write_text(json.dumps(Plugin.thumb_times, indent=1), encoding="utf-8")
+        except Exception:
+            logger.exception("Could not save thumbnails.json")
+
+    def _thumb_time(self, clip: Path) -> float | None:
+        t = self._thumbs().get(str(clip))
+        return float(t) if isinstance(t, (int, float)) else None
+
+    def _move_thumb(self, old: Path, new: Path | None, shift: float = 0.0, length: float | None = None):
+        """Carry a chosen thumbnail to a clip's new path (None = forget it). For a trim,
+        shift is where the trim starts; a frame outside the trim is forgotten."""
+        t = self._thumbs().pop(str(old), None)
+        if t is not None and new is not None:
+            t -= shift
+            if t >= 0 and (length is None or t < length):
+                self._thumbs()[str(new)] = round(t, 3)
+        self._save_thumbs()
+
+    async def set_thumbnail(self, path: str, seconds=None):
+        """Use the frame at `seconds` as the clip's thumbnail; None goes back to the default."""
+        server = Plugin.clip_server
+        clip = server.resolve(path) if server else None
+        if not clip:
+            return {"ok": False, "error": "Clip not found (moved or deleted?)"}
+        if seconds is None:
+            self._thumbs().pop(str(clip), None)
+        else:
+            self._thumbs()[str(clip)] = round(max(0.0, float(seconds)), 3)
+        self._save_thumbs()
+        return {"ok": True, "thumb": self._thumb_time(clip)}
+
+    async def rename_clip(self, path: str, name: str):
+        return await self._locked(path, lambda: self._rename_clip(path, name))
+
+    async def _rename_clip(self, path: str, name: str):
+        """Rename a clip in its folder. The name is cleaned for the file system; a name
+        another clip already has is refused."""
+        server = Plugin.clip_server
+        clip = server.resolve(path) if server else None
+        if not clip:
+            return {"ok": False, "error": "Clip not found (moved or deleted?)"}
+        name = (name or "").strip()
+        if name.lower().endswith(".mp4"):
+            name = name[:-4]
+        # Characters SD cards (exFAT) and Linux can't hold, then no leading dots (hidden files).
+        name = re.sub(r'[\x00-\x1f/\\:*?"<>|]', "", name).strip().lstrip(".").strip()
+        name = name[:150].rstrip(" .")
+        if not name:
+            return {"ok": False, "error": "Type a name first"}
+        dest = clip.with_name(name + clip.suffix)
+        if dest == clip:
+            return {"ok": True, "path": str(clip), "name": clip.stem}
+        try:
+            if dest.exists():
+                if os.path.samefile(dest, clip):  # only the letter case changed (exFAT ignores case)
+                    tmp = clip.with_name(f".{clip.stem}.renaming-{secrets.token_hex(4)}{clip.suffix}")
+                    os.rename(clip, tmp)
+                    os.rename(tmp, dest)
+                else:
+                    return {"ok": False, "error": "Another clip already has that name"}
+            else:
+                os.rename(clip, dest)
+        except Exception as e:
+            logger.exception("rename_clip")
+            return {"ok": False, "error": str(e)}
+        drop_cached(clip)
+        Plugin.probe_cache.pop(str(clip), None)
+        self._move_thumb(clip, dest)
+        logger.info(f"Renamed {clip} -> {dest}")
+        return {"ok": True, "path": str(dest), "name": dest.stem}
+
+    def _remove_trim_leftovers(self):
+        """Delete hidden temp files a trim left behind if it was interrupted (originals are never touched)."""
+        for root in self._clip_roots():
+            for folder in (root, root / FAVORITES):
+                try:
+                    for f in folder.glob(".*.trimming*.mp4"):
+                        f.unlink()
+                        logger.info(f"Removed leftover {f}")
+                except Exception:
+                    pass
+
     async def _probe_clip(self, path: Path) -> dict:
         key = cache_key(path)
         hit = Plugin.probe_cache.get(str(path))
@@ -1370,6 +1726,8 @@ class Plugin:
                 if not folder.is_dir():
                     continue
                 for f in folder.glob("*.mp4"):
+                    if f.name.startswith("."):
+                        continue  # a trim being written
                     try:
                         st = f.stat()
                     except OSError:
@@ -1377,7 +1735,8 @@ class Plugin:
                     if st.st_size == 0 or any(c["path"] == str(f) for c in clips):
                         continue
                     clips.append({"path": str(f), "name": f.stem, "mtime": st.st_mtime,
-                                  "size": st.st_size, "location": where, "favorite": fav})
+                                  "size": st.st_size, "location": where, "favorite": fav,
+                                  "thumb": self._thumb_time(f)})
         clips.sort(key=lambda c: c["mtime"], reverse=True)
         sem = asyncio.Semaphore(4)
 
@@ -1392,7 +1751,30 @@ class Plugin:
         server = Plugin.clip_server
         return {"base": server.base if server and server.httpd else "", "clips": clips}
 
+    async def _locked(self, path: str, work):
+        """Run work() only if nothing else is changing this clip. A second request
+        (a double-pressed button, say) is refused instead of racing the first."""
+        server = Plugin.clip_server
+        clip = server.resolve(path) if server else None
+        key = str(clip) if clip else os.path.realpath(path or "")
+        if key in Plugin.busy_clips:
+            return {"ok": False, "error": "Still working on this clip", "busy": True}
+        Plugin.busy_clips.add(key)
+        try:
+            return await work()
+        finally:
+            Plugin.busy_clips.discard(key)
+
     async def favorite_clip(self, path: str, favorite: bool = True):
+        return await self._locked(path, lambda: self._favorite_clip(path, favorite))
+
+    async def trim_clip(self, path: str, start: float, end: float, discard_original: bool = False):
+        return await self._locked(path, lambda: self._trim_clip(path, start, end, discard_original))
+
+    async def delete_clip(self, path: str):
+        return await self._locked(path, lambda: self._delete_clip(path))
+
+    async def _favorite_clip(self, path: str, favorite: bool = True):
         """Favorite: move the clip into its folder's "Favorites" subfolder. Unfavorite: move it back."""
         server = Plugin.clip_server
         clip = server.resolve(path) if server else None
@@ -1411,6 +1793,7 @@ class Plugin:
                 dest = dest_dir / f"{clip.stem} ({n}){clip.suffix}"
                 n += 1
             os.rename(clip, dest)  # same folder tree, same drive: an instant rename
+            self._move_thumb(clip, dest)
         except Exception as e:
             logger.exception("favorite_clip")
             return {"ok": False, "error": str(e)}
@@ -1419,7 +1802,157 @@ class Plugin:
         logger.info(f"{'Favorited' if favorite else 'Unfavorited'} {clip} -> {dest}")
         return {"ok": True, "path": str(dest), "name": dest.stem, "favorite": bool(favorite)}
 
-    async def delete_clip(self, path: str):
+    # ----------------------------- trimming ----------------------------- #
+    #
+    # Trims are stream copies (no re-encode, every track kept). A copied clip must
+    # start on a keyframe, so the Trim mode snaps its start to one. Measured with
+    # ffmpeg 8: `-ss K -i clip -c copy` starts exactly on keyframe K for -ss at K
+    # or just after, but half a millisecond before K it starts on the previous
+    # keyframe. So the seek is K + 0.5 ms, never rounded down. Our encoders write
+    # no B-frames, so the end can be any frame.
+
+    async def _keyframes(self, clip: Path) -> tuple[list[float], bool]:
+        """(keyframe times in seconds from the clip's start, has B-frames)."""
+        env = clean_env()
+        rc, out = await run_cmd(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                 "packet=pts_time,flags", "-of", "csv=p=0", str(clip)], env, timeout=60)
+        if rc != 0:
+            raise RuntimeError(f"ffprobe failed: {out.strip()[-200:]}")
+        # Times are measured from the file's start (ffmpeg's -ss and the player use that
+        # timeline), not the video stream's: the video can start a few ms after the audio,
+        # and a seek that lands those ms before a keyframe starts at the previous one.
+        rc2, st = await run_cmd(["ffprobe", "-v", "error", "-show_entries",
+                                 "format=start_time", "-of", "csv=p=0", str(clip)], env, timeout=20)
+        try:
+            start = float(st.strip().splitlines()[0]) if rc2 == 0 else 0.0
+        except (ValueError, IndexError):
+            start = 0.0
+        keys, pts, bframes = [], [], False
+        for line in out.splitlines():
+            parts = line.split(",")
+            if len(parts) < 2:
+                continue
+            try:
+                t = float(parts[0])
+            except ValueError:
+                continue
+            if pts and t < pts[-1]:
+                bframes = True  # stored out of display order
+            pts.append(t)
+            if "K" in parts[1]:
+                keys.append(round(t - start, 6))
+        return sorted(set(keys)), bframes
+
+    async def _check_clip_file(self, path: Path, want: float) -> str:
+        """"" if the MP4 is whole, else what's wrong. The length in the header isn't
+        enough: a file cut short still claims its full length (its index is at the
+        front), so also read its video packets and check they really reach the end."""
+        # -v quiet: only the JSON on stdout (run_cmd merges stderr into it).
+        rc, pj = await run_cmd(["ffprobe", "-v", "quiet", "-show_entries",
+                                "stream=codec_type:format=duration:packet=pts_time", "-select_streams", "v:0",
+                                "-of", "json", str(path)], clean_env(), timeout=120)
+        if rc != 0:
+            return f"ffprobe failed: {pj.strip()[-200:]}"
+        try:
+            pj = json.loads(pj)
+            got = float(pj.get("format", {}).get("duration") or 0)
+            kinds = [st.get("codec_type") for st in pj.get("streams", [])]
+            last_video = max((float(pk["pts_time"]) for pk in pj.get("packets", [])
+                              if pk.get("pts_time") not in (None, "N/A")), default=0.0)
+        except Exception as e:
+            return f"unreadable probe: {e}"
+        if "video" not in kinds:
+            return f"no video stream ({kinds})"
+        if abs(got - want) > max(1.0, want * 0.05):
+            return f"length {got:.2f}s, expected {want:.2f}s"
+        if last_video < want - max(1.0, want * 0.05):
+            return f"video stops at {last_video:.2f}s of {want:.2f}s (file cut short)"
+        return ""
+
+    async def clip_keyframes(self, path: str):
+        """Keyframe times for the Trim mode's start snapping."""
+        server = Plugin.clip_server
+        clip = server.resolve(path) if server else None
+        if not clip:
+            return {"ok": False, "error": "Clip not found (moved or deleted?)"}
+        try:
+            keys, bframes = await self._keyframes(clip)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+        info = await self._probe_clip(clip)
+        return {"ok": True, "keyframes": keys or [0.0], "b_frames": bframes, "duration": info["duration"]}
+
+    async def _trim_clip(self, path: str, start: float, end: float, discard_original: bool = False):
+        """Save [start, end] of a clip as a stream copy. The start snaps back to a keyframe.
+
+        Keeps the original unless discard_original, in which case the trimmed clip
+        replaces it under the same name (only after the trim has been written).
+        """
+        server = Plugin.clip_server
+        clip = server.resolve(path) if server else None
+        if not clip:
+            return {"ok": False, "error": "Clip not found (moved or deleted?)"}
+        tmp = None
+        try:
+            start, end = float(start), float(end)
+            keys, _ = await self._keyframes(clip)
+            info = await self._probe_clip(clip)
+            dur = info["duration"] or end
+            end = min(end, dur)
+            key = max([k for k in keys if k <= start + 0.001] or [0.0])
+            if end - key < 0.5:
+                return {"ok": False, "error": "Selection is too short"}
+            orig_stat = clip.stat()
+            if discard_original:
+                final = clip
+            else:
+                final = clip.with_name(f"{clip.stem} (trim){clip.suffix}")
+                n = 2
+                while final.exists():
+                    final = clip.with_name(f"{clip.stem} (trim {n}){clip.suffix}")
+                    n += 1
+            # Hidden, unique temp file: never shown in the list, never shared with another save.
+            tmp = clip.with_name(f".{clip.stem}.trimming-{secrets.token_hex(4)}{clip.suffix}")
+            args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-ss", f"{key + 0.0005:.4f}", "-i", str(clip), "-t", f"{end - key:.3f}",
+                    "-map", "0", "-c", "copy", "-map_metadata", "0",
+                    "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(tmp)]
+            rc, log = await run_cmd(args, clean_env(), timeout=600)
+            if rc != 0 or not tmp.exists() or tmp.stat().st_size == 0:
+                logger.error(f"trim failed ({rc}): {log}")
+                return {"ok": False, "error": f"ffmpeg failed: {log.strip()[-200:]}"}
+            # Check the result before it can replace anything.
+            problem = await self._check_clip_file(tmp, end - key)
+            if problem:
+                logger.error(f"trim check failed for {tmp}: {problem}")
+                return {"ok": False, "error": "The trimmed clip didn't come out right, so nothing was changed"}
+            # The trimmed clip keeps the original's date, so it sorts next to it.
+            os.utime(tmp, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+            if discard_original:
+                drop_cached(clip)
+                Plugin.probe_cache.pop(str(clip), None)
+            os.replace(tmp, final)
+            tmp = None
+            if discard_original:  # the chosen frame moves with the cut, if it's still in it
+                self._move_thumb(clip, final, shift=key, length=end - key)
+            logger.info(f"Trimmed {clip} [{key:.3f}-{end:.3f}] -> {final}"
+                        f"{' (original replaced)' if discard_original else ''}")
+            st = final.stat()
+            out = {"path": str(final), "name": final.stem, "mtime": st.st_mtime, "size": st.st_size,
+                   "favorite": final.parent.name == FAVORITES}
+            out.update(await self._probe_clip(final))
+            return {"ok": True, "clip": out, "start": key, "end": end, "replaced": bool(discard_original)}
+        except Exception as e:
+            logger.exception("trim_clip")
+            return {"ok": False, "error": str(e)}
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink()
+                except Exception:
+                    pass
+
+    async def _delete_clip(self, path: str):
         """Delete one clip (the Clips page asks for confirmation first)."""
         server = Plugin.clip_server
         clip = server.resolve(path) if server else None
@@ -1431,6 +1964,7 @@ class Plugin:
             return {"ok": False, "error": str(e)}
         drop_cached(clip)
         Plugin.probe_cache.pop(str(clip), None)
+        self._move_thumb(clip, None)
         logger.info(f"Deleted clip {clip}")
         return {"ok": True}
 
@@ -1503,32 +2037,114 @@ class Plugin:
         await asyncio.sleep(5)
         await self.download_gstreamer()
 
+    async def _analyze_clip(self, clip: Path, seconds: float = 30) -> list[str]:
+        """Frame pacing and colour labels of a saved clip, to tell why playback looks
+        choppy or dark: real frame rate, late frames, longest gap, colour range/matrix."""
+        env = clean_env()
+        rc, info = await run_cmd(["ffprobe", "-v", "quiet", "-select_streams", "v:0", "-show_entries",
+                                  "stream=width,height,pix_fmt,r_frame_rate,avg_frame_rate,color_range,"
+                                  "color_space,color_primaries,color_transfer,bit_rate:format=duration",
+                                  "-of", "json", str(clip)], env, timeout=30)
+        try:
+            j = json.loads(info) if rc == 0 else {}
+            st = (j.get("streams") or [{}])[0]
+            dur = float(j.get("format", {}).get("duration") or 0)
+        except Exception:
+            return [f"Clip analysis: could not read {clip.name}"]
+        rc, pk = await run_cmd(["ffprobe", "-v", "quiet", "-select_streams", "v:0", "-read_intervals",
+                                f"%+{int(seconds)}", "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+                                str(clip)], env, timeout=60)
+        ts = []
+        for line in pk.splitlines():
+            try:
+                ts.append(float(line.split(",")[0]))
+            except ValueError:
+                pass
+        ts.sort()
+        lines = [f"Newest clip: {clip.name}",
+                 f"  {st.get('width')}x{st.get('height')} {st.get('pix_fmt')}, "
+                 f"{int(st.get('bit_rate') or 0) // 1000} kbps, {dur:.1f}s"]
+        if len(ts) > 10:
+            gaps = [b - a for a, b in zip(ts, ts[1:])]
+            span = ts[-1] - ts[0]
+            fps = (len(ts) - 1) / span if span > 0 else 0
+            mean = span / len(gaps)
+            bunched = sum(g < 0.003 for g in gaps)          # stamped almost on top of the previous frame
+            late = sum(g > mean * 1.5 for g in gaps)          # noticeably longer than the average gap
+            sd = (sum((g - mean) ** 2 for g in gaps) / len(gaps)) ** 0.5
+            lines.append(f"  Frame rate: {fps:.1f} fps average (first {span:.0f}s)")
+            lines.append(f"  Smoothness: timing spread {1000 * sd:.1f} ms (smooth is under 3),"
+                         f" {100 * bunched / len(gaps):.0f}% of frames bunched,"
+                         f" {100 * late / len(gaps):.0f}% late, longest gap {1000 * max(gaps):.0f} ms")
+        else:
+            lines.append("  Frame rate: too few frames to measure")
+        tag = lambda k: st.get(k) or "unset"
+        lines.append(f"  Colour: range {tag('color_range')}, matrix {tag('color_space')}, "
+                     f"primaries {tag('color_primaries')}, transfer {tag('color_transfer')}")
+        return lines
+
     async def diagnostics(self):
+        """Readable report: titled sections, a blank line between them."""
         await self._probe()
-        lines = list(Plugin.probe_report)
-        lines.append("Buttons: " + (Plugin.reader.describe() if Plugin.reader else "not started"))
-        lines.append(f"Running as uid {os.getuid()}, Decky {getattr(decky, 'DECKY_VERSION', '?')}")
-        lines.append(f"Status: {Plugin.status} {Plugin.error}".strip())
+        sections = []
+
+        rec = [f"Status: {Plugin.status} {Plugin.error}".strip()]
         if getattr(Plugin, "engine_desc", ""):
-            lines.append(f"Engine: {Plugin.engine_desc}")
+            rec.append(f"Engine: {Plugin.engine_desc}")
+        groups = set()
+        for pid in _capture_scan():
+            try:
+                groups.add(os.getpgid(pid))
+            except OSError:
+                pass
+        want = 1 if Plugin.proc and Plugin.proc.returncode is None else 0
+        rec.append(f"Captures running: {len(groups)} (should be {want})"
+                   + ("  ← extra ones are stopped when the buffer restarts" if len(groups) > want else ""))
+        rec.append(f"Leftover captures stopped since the plugin started: {Plugin.strays_stopped}")
+        sections.append(("Recording", rec))
+
+        check = list(Plugin.probe_report)
         try:
             man = json.loads((components_dir() / "manifest.json").read_text())
-            lines.append(f"Downloaded ({man.get('mode')}): " + ", ".join(f"{k} {v}" for k, v in man.get("packages", {}).items()))
+            check.append(f"Downloaded ({man.get('mode')}): "
+                         + ", ".join(f"{k} {v}" for k, v in man.get("packages", {}).items()))
         except Exception:
-            lines.append("Downloaded GStreamer: none")
+            check.append("Downloaded GStreamer: none")
+        sections.append(("Capture check", check))
+
+        try:
+            newest = (await self.list_clips())["clips"]
+            if newest:
+                clip = [l.strip() for l in await self._analyze_clip(Path(newest[0]["path"]))]
+                clip = [l.replace("Newest clip: ", "File: ", 1) for l in clip]
+            else:
+                clip = ["None saved yet"]
+        except Exception as e:
+            clip = [f"Analysis failed: {e}"]
+        sections.append(("Newest clip", clip))
+
         mics, default_mic = await list_mic_sources()
-        lines.append(f"Microphones: {', '.join(m['name'] for m in mics) or 'none found'} (default: {default_mic or '?'})")
+        audio = [f"Microphones: {', '.join(m['name'] for m in mics) or 'none found'}",
+                 f"Default mic: {default_mic or '?'}"]
         if Plugin.mic_note:
-            lines.append(f"Mic: {Plugin.mic_note}")
+            audio.append(f"Mic: {Plugin.mic_note}")
+        sections.append(("Audio", audio))
+
         mounts = removable_mounts()
-        lines.append("Removable storage: " + (", ".join(m["mount"] for m in mounts) or "none found"))
+        sections.append(("System", [
+            "Buttons: " + (Plugin.reader.describe() if Plugin.reader else "not started"),
+            f"Removable storage: {', '.join(m['mount'] for m in mounts) or 'none found'}",
+            f"Running as uid {os.getuid()}, Decky {getattr(decky, 'DECKY_VERSION', '?')}",
+        ]))
+
         try:
             tail = child_log_file().read_bytes()[-1500:].decode(errors="replace")
-            lines.append("--- capture log (last lines) ---")
-            lines += [l for l in tail.splitlines() if l.strip()][-12:]
+            log = [l for l in tail.splitlines() if l.strip()][-12:] or ["(empty)"]
         except Exception:
-            lines.append("No capture log yet")
-        return "\n".join(lines)
+            log = ["No capture log yet"]
+        sections.append(("Capture log (last lines)", log))
+
+        return "\n\n".join(f"{title}\n" + "\n".join(lines) for title, lines in sections)
 
     # ----------------------------- lifecycle ---------------------------- #
 
@@ -1552,8 +2168,9 @@ class Plugin:
         Plugin.watchdog_task = loop.create_task(self._watchdog())
         loop.create_task(self._auto_download())
         try:
-            Plugin.clip_server = ClipServer(self._clip_roots)
+            Plugin.clip_server = ClipServer(self._clip_roots, self._thumb_time)
             Plugin.clip_server.start()
+            self._remove_trim_leftovers()
         except Exception:
             logger.exception("clip server")
             Plugin.clip_server = None

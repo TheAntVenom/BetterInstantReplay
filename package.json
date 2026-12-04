@@ -1,6 +1,6 @@
 {
   "name": "better-instant-replay",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Hold-to-save instant replay for the Steam Deck (Decky Loader plugin)",
   "type": "module",
   "license": "BSD-3-Clause",
