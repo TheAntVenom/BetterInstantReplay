@@ -164,10 +164,6 @@ function onTick() {
   hold.ticks += 1;
   const secs = Math.min(hold.ticks * S("seconds_per_tick", 60), maxSeconds());
   if (S("tick_sound", true)) playTick();
-  if (S("hold_toasts", true)) {
-    const capped = hold.ticks * S("seconds_per_tick", 60) >= maxSeconds();
-    toast(`⏺ ${fmt(secs)}${capped ? " (max)" : ""}`, "Release to save", 900);
-  }
 }
 
 async function onComboUp() {
@@ -186,9 +182,8 @@ async function onComboUp() {
   try {
     const res = await call("save_clip", requested, appName, heldFor);
     if (res && res.ok) {
-      let body = res.short
-        ? `Only ${res.label} was buffered (asked for ${fmt(requested)})`
-        : `${appName || "Replay"} saved`;
+      let body = appName || "Better Instant Replay";
+      if (res.short) body += " · that's everything in the buffer";
       if (res.note) body += ` · ${res.note}`;
       toast(`Saved ${res.label} clip`, body, 4000);
     } else {
@@ -319,11 +314,6 @@ function Content() {
         label: "Tick sound",
         checked: !!st.tick_sound,
         onChange: (v) => { set({ tick_sound: v }); if (v) playTick(); },
-      })),
-      row(h(ToggleField, {
-        label: "Show length",
-        checked: !!st.hold_toasts,
-        onChange: (v) => set({ hold_toasts: v }),
       })),
     ),
 

@@ -905,6 +905,22 @@ class Plugin:
         segs.sort()
         return [p for _, p in segs]
 
+    def _timed_segments(self) -> list[tuple[float, float, Path]]:
+        """(start, end, path) in wall-clock time. A segment's file is last written when
+        it ends, so its end is its mtime and its start is the previous segment's end."""
+        out = []
+        prev = None
+        for p in self._segments():
+            try:
+                end = p.stat().st_mtime
+            except FileNotFoundError:
+                continue
+            # After a gap (capture restarted) we don't know the start; assume a full segment.
+            start = prev if prev is not None and end - prev < SEGMENT_SECONDS * 3 else end - SEGMENT_SECONDS
+            out.append((start, end, p))
+            prev = end
+        return out
+
     def _resolve_save_dir(self) -> tuple[Path, str]:
         """Returns (folder, note). Falls back to internal storage if the SD card is gone."""
         chosen = (Plugin.settings.get("save_dir") or "").strip()
@@ -937,26 +953,31 @@ class Plugin:
         try:
             seconds = max(1.0, float(seconds))
             end_offset = max(0.0, float(end_offset))
-            segs = self._segments()
-            # Drop segments written after the press (rounded to whole segments).
-            drop = int(end_offset // SEGMENT_SECONDS)
-            if drop and len(segs) > drop:
-                segs = segs[:-drop]
-            if not segs:
+            # The clip is the wall-clock window [press - seconds, press].
+            end_t = time.time() - end_offset
+            start_t = end_t - seconds
+            timed = [t for t in self._timed_segments() if t[1] > start_t and t[0] < end_t]
+            if not timed:
                 return {"ok": False, "error": "Replay buffer is empty, try again in a few seconds"}
-            count = min(len(segs), max(1, math.ceil(seconds / SEGMENT_SECONDS)))
-            chosen = segs[-count:]
+            chosen = [p for _, _, p in timed]
+            clip_start = max(start_t, timed[0][0])
+            skip = max(0.0, clip_start - timed[0][0])   # trim the front of the first segment
+            length = max(1.0, end_t - clip_start)       # and cut the tail at the press
+            short = timed[0][0] > start_t + 1.5         # buffer didn't reach back far enough
 
             out_dir, note = self._resolve_save_dir()
             out_dir.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime("%Y-%m-%d %H-%M-%S")
-            label = fmt_duration(count * SEGMENT_SECONDS).replace(":", "m") + "s"
+            label = fmt_duration(length).replace(":", "m") + "s"
             out = out_dir / f"{safe_filename(app_name)} {stamp} ({label}).mp4"
 
             list_file = Plugin.buffer_dir / f"concat-{os.getpid()}.txt"
             list_file.write_text("".join(f"file '{p}'\n" for p in chosen), encoding="utf-8")
             args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                    "-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy"]
+                    "-f", "concat", "-safe", "0"]
+            if skip > 0.5:
+                args += ["-ss", f"{skip:.2f}"]
+            args += ["-i", str(list_file), "-t", f"{length:.2f}", "-c", "copy"]
             if Plugin.audio_codec == "aac":
                 args += ["-bsf:a", "aac_adtstoasc"]
             args += ["-movflags", "+faststart", str(out)]
@@ -965,7 +986,7 @@ class Plugin:
                 logger.error(f"ffmpeg failed ({rc}): {log}")
                 return {"ok": False, "error": f"ffmpeg failed: {log.strip()[-200:]}"}
 
-            duration = count * SEGMENT_SECONDS
+            duration = length
             rc, probe = await run_cmd(["ffprobe", "-v", "error", "-show_entries", "format=duration",
                                        "-of", "csv=p=0", str(out)], clean_env(), timeout=30)
             try:
@@ -976,7 +997,7 @@ class Plugin:
             logger.info(f"Saved clip {out} ({duration:.1f}s)")
             return {"ok": True, "seconds": duration, "label": fmt_duration(duration),
                     "path": str(out), "folder": str(out_dir), "note": note,
-                    "requested": seconds, "short": duration + SEGMENT_SECONDS < seconds}
+                    "requested": seconds, "short": short}
         except Exception as e:
             logger.exception("save_clip failed")
             return {"ok": False, "error": str(e)}
@@ -991,7 +1012,8 @@ class Plugin:
     # ----------------------------- frontend API ------------------------- #
 
     async def get_state(self):
-        segs = self._segments() if Plugin.status == "running" else []
+        timed = self._timed_segments() if Plugin.status == "running" else []
+        buffered = (timed[-1][1] - timed[0][0]) if timed else 0
         locations = [{"label": "Internal storage", "path": ""}]
         for m in removable_mounts():
             locations.append({"label": m["label"], "path": str(Path(m["mount"]) / "Better Instant Replay")})
@@ -1003,7 +1025,7 @@ class Plugin:
             "status": Plugin.status,
             "error": Plugin.error,
             "engine": getattr(Plugin, "engine_desc", ""),
-            "buffered_seconds": len(segs) * SEGMENT_SECONDS,
+            "buffered_seconds": round(buffered),
             "buffer_location": "RAM" if Plugin.buffer_dir and str(Plugin.buffer_dir).startswith("/dev/shm") else "disk",
             "save_locations": locations,
             "default_save_dir": default_save_dir(),
