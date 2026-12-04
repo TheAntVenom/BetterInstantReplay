@@ -362,6 +362,23 @@ function Content() {
         layout: "below",
         onClick: async () => { setDiag("Checking…"); setDiag(await call("diagnostics")); },
       }, "Run diagnostics")),
+      row(h(ButtonItem, {
+        layout: "below",
+        description: "Fetches GStreamer from Valve's SteamOS package server into the plugin's folder (about 15 MB, no root)",
+        disabled: !!s.downloading,
+        onClick: async () => {
+          const res = await call("download_gstreamer");
+          setState(res);
+          const r = res && res.download_result;
+          if (r) toast(r.ok ? "Capture parts installed" : "Download failed", r.message, 5000);
+        },
+      }, s.downloading ? "Downloading…" : "Download capture parts")),
+      s.downloading && row(h(Field, { label: "Downloading", description: s.downloading, focusable: false })),
+      !s.downloading && s.last_download && row(h(Field, {
+        label: s.last_download.ok ? "Capture parts installed" : "Download failed",
+        description: s.last_download.message,
+        focusable: false,
+      })),
       diag && row(h("pre", {
         style: { whiteSpace: "pre-wrap", fontSize: "11px", lineHeight: "1.3", margin: 0, overflowX: "hidden" },
       }, diag)),

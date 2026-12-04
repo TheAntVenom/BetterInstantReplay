@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import shlex
 import signal
 import time
 from datetime import datetime
@@ -162,7 +163,8 @@ def legacy_lib_dirs() -> list[Path]:
 class Engine:
     """One way of running the capture pipeline."""
 
-    def __init__(self, name: str, env: dict, postproc: str, encoders: list[str]):
+    def __init__(self, name: str, env: dict, postproc: str, encoders: list[str], kind: str = "gst"):
+        self.kind = kind  # "gst": all-GStreamer pipeline, "ffmpeg": GStreamer capture piped into ffmpeg
         self.name = name
         self.env = env
         self.postproc = postproc
@@ -188,6 +190,244 @@ def encoder_variants(element: str, kbps: int) -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
+# Capture components downloaded from Valve's SteamOS package server
+# --------------------------------------------------------------------------- #
+#
+# If SteamOS lacks some GStreamer pieces, we fetch a complete, self-consistent
+# GStreamer stack from the same repositories the Deck itself uses (read from
+# /etc/pacman.conf), unpack it into the plugin's data folder and run it from
+# there. Nothing is installed system-wide and no root is needed.
+
+GST_STACK = [
+    "gstreamer",
+    "gst-plugins-base-libs",
+    "gst-plugins-base",
+    "gst-plugins-good",
+    "gst-plugins-bad-libs",
+    "gst-plugins-bad",
+    "gst-libav",
+    "gst-plugin-pipewire",
+]
+
+
+def components_dir() -> Path:
+    return Path(decky.DECKY_PLUGIN_RUNTIME_DIR) / "gst"
+
+
+def components_env(root: Path) -> dict:
+    lib = root / "usr" / "lib"
+    try:
+        mode = json.loads((root / "manifest.json").read_text()).get("mode", "full")
+    except Exception:
+        mode = "full"
+    if mode == "fillin":
+        # Same GStreamer version as SteamOS: just add our plugins to the search path.
+        return clean_env({
+            "GST_PLUGIN_PATH": str(lib / "gstreamer-1.0"),
+            "LD_LIBRARY_PATH": str(lib),
+            "GST_REGISTRY": str(root / "registry.bin"),
+        })
+    return clean_env({
+        "PATH": f"{root / 'usr' / 'bin'}:/usr/local/bin:/usr/bin:/bin",
+        "LD_LIBRARY_PATH": str(lib),
+        "GST_PLUGIN_SYSTEM_PATH": str(lib / "gstreamer-1.0"),
+        "GST_PLUGIN_SCANNER": str(lib / "gstreamer-1.0" / "gst-plugin-scanner"),
+        "GST_REGISTRY": str(root / "registry.bin"),
+    })
+
+
+def components_ready(root: Path) -> bool:
+    try:
+        mode = json.loads((root / "manifest.json").read_text()).get("mode", "full")
+    except Exception:
+        return False
+    return mode == "fillin" or (root / "usr" / "bin" / "gst-launch-1.0").exists()
+
+
+def installed_packages() -> dict[str, str]:
+    """{name: version} from pacman's local database (readable without root)."""
+    out = {}
+    for desc in Path(PACMAN_LOCAL).glob("*/desc"):
+        try:
+            lines = desc.read_text(encoding="utf-8", errors="replace").splitlines()
+            name = lines[lines.index("%NAME%") + 1]
+            ver = lines[lines.index("%VERSION%") + 1]
+            out[name] = ver
+        except Exception:
+            pass
+    return out
+
+
+def upstream_minor(version: str) -> str:
+    """'1:1.28.5-2' -> '1.28'"""
+    v = version.split(":", 1)[-1].split("-", 1)[0]
+    return ".".join(v.split(".")[:2])
+
+
+PACMAN_CONF = "/etc/pacman.conf"
+PACMAN_LOCAL = "/var/lib/pacman/local"
+
+
+def pacman_repos() -> list[tuple[str, list[str]]]:
+    """[(repo, [server urls])] from the Deck's own pacman.conf, in priority order."""
+    def read(path: str) -> list[str]:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return f.read().splitlines()
+        except Exception:
+            return []
+
+    repos: list[tuple[str, list[str]]] = []
+    current = None
+    for raw in read(PACMAN_CONF):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            name = line[1:-1]
+            current = None if name == "options" else (name, [])
+            if current:
+                repos.append(current)
+            continue
+        if not current or "=" not in line:
+            continue
+        key, val = (s.strip() for s in line.split("=", 1))
+        if key == "Server":
+            current[1].append(val)
+        elif key == "Include":
+            for inc in read(val):
+                inc = inc.split("#", 1)[0].strip()
+                if inc.startswith("Server") and "=" in inc:
+                    current[1].append(inc.split("=", 1)[1].strip())
+    out = []
+    for name, servers in repos:
+        urls = [s.replace("$repo", name).replace("$arch", "x86_64") for s in servers]
+        if urls:
+            out.append((name, urls))
+    return out
+
+
+async def curl(url: str, dest: Path, timeout: float = 300) -> bool:
+    rc, out = await run_cmd(
+        ["curl", "-fsSL", "--retry", "2", "--connect-timeout", "15", "-o", str(dest), url],
+        clean_env(), timeout=timeout,
+    )
+    if rc != 0:
+        logger.warning(f"download failed {url}: {out.strip()}")
+    return rc == 0 and dest.exists() and dest.stat().st_size > 0
+
+
+async def untar(archive: Path, dest: Path, members: list[str] | None = None) -> bool:
+    dest.mkdir(parents=True, exist_ok=True)
+    for tool in (["bsdtar"], ["tar", "--wildcards"]):
+        rc, out = await run_cmd(tool + ["-xf", str(archive), "-C", str(dest)] + (members or []),
+                                clean_env(), timeout=300)
+        if rc == 0:
+            return True
+        logger.warning(f"{tool[0]} failed on {archive.name}: {out.strip()[-300:]}")
+    return False
+
+
+def parse_repo_db(db_dir: Path) -> dict[str, dict]:
+    """Read the 'desc' files of an extracted pacman repo database."""
+    pkgs = {}
+    for desc in db_dir.glob("*/desc"):
+        fields, key = {}, None
+        for line in desc.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("%") and line.endswith("%"):
+                key = line.strip("%")
+                fields[key] = []
+            elif line and key:
+                fields[key].append(line)
+        if "NAME" in fields and "FILENAME" in fields:
+            pkgs[fields["NAME"][0]] = {
+                "filename": fields["FILENAME"][0],
+                "version": fields.get("VERSION", ["?"])[0],
+                "sha256": (fields.get("SHA256SUM") or [""])[0],
+            }
+    return pkgs
+
+
+async def download_components(progress) -> tuple[bool, str]:
+    """Fetch GST_STACK from the Deck's repos into components_dir(). Returns (ok, message)."""
+    import hashlib
+    import shutil
+
+    repos = pacman_repos()
+    if not repos:
+        return False, "Could not read /etc/pacman.conf"
+    work = Path(decky.DECKY_PLUGIN_RUNTIME_DIR) / "download"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+
+    # 1. Find which repo has each package (first repo wins, like pacman).
+    found: dict[str, tuple[dict, list[str]]] = {}
+    for i, (repo, urls) in enumerate(repos):
+        if all(p in found for p in GST_STACK):
+            break
+        await progress(f"Reading package list ({repo})…")
+        db = work / f"{repo}.db"
+        ok = False
+        for base in urls:
+            if await curl(f"{base}/{repo}.db", db, timeout=120):
+                ok = True
+                break
+        if not ok:
+            continue
+        db_dir = work / f"db-{i}"
+        if not await untar(db, db_dir):
+            continue
+        for name, info in parse_repo_db(db_dir).items():
+            if name in GST_STACK and name not in found:
+                found[name] = (info, urls)
+    # Prefer "fill-in": only fetch the gst packages SteamOS doesn't have, if they're
+    # the same GStreamer release as the installed core. Otherwise fetch the whole stack.
+    installed = installed_packages()
+    core = installed.get("gstreamer")
+    wanted = [p for p in GST_STACK if p not in installed]
+    mode = "fillin"
+    if not core or not wanted or any(
+            p in found and upstream_minor(found[p][0]["version"]) != upstream_minor(core) for p in wanted):
+        mode, wanted = "full", list(GST_STACK)
+    logger.info(f"download mode={mode} core={core} wanted={wanted}")
+    missing = [p for p in wanted if p not in found]
+    if missing:
+        return False, f"Packages not found on the SteamOS server: {', '.join(missing)}"
+
+    # 2. Download, verify and unpack into a fresh folder, then swap it in.
+    stage = Path(decky.DECKY_PLUGIN_RUNTIME_DIR) / "gst-new"
+    shutil.rmtree(stage, ignore_errors=True)
+    manifest = {"mode": mode, "packages": {}}
+    for n, name in enumerate(wanted, 1):
+        info, urls = found[name]
+        await progress(f"Downloading {name} ({n}/{len(wanted)})…")
+        pkg = work / info["filename"]
+        ok = False
+        for base in urls[:3]:
+            if await curl(f"{base}/{info['filename']}", pkg):
+                ok = True
+                break
+        if not ok:
+            return False, f"Download failed: {info['filename']}"
+        if info["sha256"]:
+            digest = hashlib.sha256(pkg.read_bytes()).hexdigest()
+            if digest != info["sha256"]:
+                return False, f"Checksum mismatch for {info['filename']}"
+        if not await untar(pkg, stage, ["usr/lib/*"] + (["usr/bin/gst-*"] if name == "gstreamer" else [])):
+            return False, f"Could not unpack {info['filename']}"
+        manifest["packages"][name] = info["version"]
+        pkg.unlink()
+    (stage / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    old = components_dir()
+    shutil.rmtree(old, ignore_errors=True)
+    stage.rename(old)
+    shutil.rmtree(work, ignore_errors=True)
+    pk = manifest["packages"]
+    return True, "Installed " + ", ".join(f"{k} {v}" for k, v in pk.items())
+
+
+# --------------------------------------------------------------------------- #
 # Plugin
 # --------------------------------------------------------------------------- #
 
@@ -207,6 +447,8 @@ class Plugin:
     probe_report: list[str] = []
     engine_desc: str = ""
     audio_codec: str | None = None
+    download_msg: str = ""
+    last_download: dict | None = None
 
     # ----------------------------- settings ----------------------------- #
 
@@ -238,6 +480,8 @@ class Plugin:
         engines: list[Engine] = []
 
         candidates = [("system", clean_env())]
+        if components_ready(components_dir()):
+            candidates.append(("downloaded", components_env(components_dir())))
         for d in legacy_lib_dirs():
             candidates.append((
                 f"legacy libs ({d.parent.name})",
@@ -253,28 +497,21 @@ class Plugin:
         report.append(f"gst-launch-1.0: {'found' if rc == 0 else 'MISSING'}")
         rc, _ = await run_cmd(["ffmpeg", "-version"], clean_env())
         report.append(f"ffmpeg: {'found' if rc == 0 else 'MISSING (needed to save clips)'}")
+        _, encs = await run_cmd(["ffmpeg", "-hide_banner", "-encoders"], clean_env())
+        _, fmts = await run_cmd(["ffmpeg", "-hide_banner", "-formats"], clean_env())
+        ff_vaapi = " h264_vaapi " in encs
+        ff_pulse = re.search(r"^\s*D\S*\s+pulse\s", fmts, re.M) is not None
+        report.append(f"ffmpeg h264_vaapi: {'yes' if ff_vaapi else 'no'}, pulse input: {'yes' if ff_pulse else 'no'}")
+        ffmpeg_engines: list[Engine] = []
 
         for label, env in candidates:
-            needed = ["pipewiresrc", "h264parse", "mpegtsmux", "splitmuxsink"]
-            have = {e: await self._has_element(e, env) for e in needed}
-            missing = [e for e, ok in have.items() if not ok]
-            if missing:
-                report.append(f"[{label}] missing: {', '.join(missing)}")
+            if not await self._has_element("pipewiresrc", env):
+                report.append(f"[{label}] missing: pipewiresrc (screen capture)")
                 continue
 
-            audio_enc = None
-            audio_codec = None
-            if await self._has_element("pulsesrc", env):
-                for a in AAC_ENCODERS:
-                    if await self._has_element(a, env):
-                        audio_enc = f"{a} bitrate=160000" if a in ("avenc_aac", "faac", "voaacenc") else a
-                        audio_codec = "aac"
-                        break
-                if not audio_enc and await self._has_element("opusenc", env):
-                    audio_enc, audio_codec = "opusenc bitrate=128000", "opus"
-            report.append(f"[{label}] audio: {audio_enc.split()[0] if audio_enc else 'NONE (video only)'}")
-
-            # New "va" plugin (gst-plugins-bad), then old gstreamer-vaapi.
+            # Engine 1: everything in GStreamer (needs gst-plugins-bad).
+            needed = ["h264parse", "mpegtsmux", "splitmuxsink"]
+            missing = [e for e in needed if not await self._has_element(e, env)]
             options = []
             if await self._has_element("vapostproc", env):
                 for enc in ("vah264enc", "vah264lpenc"):
@@ -283,15 +520,34 @@ class Plugin:
             if await self._has_element("vaapipostproc", env) and await self._has_element("vaapih264enc", env):
                 options.append((f"{label} / vaapih264enc", "vaapipostproc", "vaapih264enc"))
             if not options:
-                report.append(f"[{label}] no hardware H.264 encoder (vah264enc / vaapih264enc)")
-            for name, post, enc in options:
-                kbps = int(Plugin.settings.get("video_bitrate_kbps", 8000))
-                e = Engine(name, env, post, encoder_variants(enc, kbps))
-                e.audio_encoder, e.audio_codec = audio_enc, audio_codec
-                engines.append(e)
-                report.append(f"[{label}] usable encoder: {enc}")
+                missing.append("vah264enc (hardware encoder)")
+            if missing:
+                report.append(f"[{label}] all-GStreamer: missing {', '.join(missing)}")
+            else:
+                audio_enc = audio_codec = None
+                if await self._has_element("pulsesrc", env):
+                    for a in AAC_ENCODERS:
+                        if await self._has_element(a, env):
+                            audio_enc = f"{a} bitrate=160000" if a in ("avenc_aac", "faac", "voaacenc") else a
+                            audio_codec = "aac"
+                            break
+                    if not audio_enc and await self._has_element("opusenc", env):
+                        audio_enc, audio_codec = "opusenc bitrate=128000", "opus"
+                for name, post, enc in options:
+                    kbps = int(Plugin.settings.get("video_bitrate_kbps", 8000))
+                    e = Engine(name, env, post, encoder_variants(enc, kbps))
+                    e.audio_encoder, e.audio_codec = audio_enc, audio_codec
+                    engines.append(e)
+                    report.append(f"[{label}] all-GStreamer: OK ({enc}, audio {audio_codec or 'none'})")
 
-        Plugin.engines = engines
+            # Engine 2: GStreamer only grabs the screen, ffmpeg encodes.
+            if ff_vaapi and await self._has_element("videoconvert", env) and await self._has_element("fdsink", env):
+                fe = Engine(f"{label} capture + ffmpeg", env, "", ["hwupload", "swconvert"], kind="ffmpeg")
+                fe.audio_encoder, fe.audio_codec = ("aac", "aac") if ff_pulse else (None, None)
+                ffmpeg_engines.append(fe)
+                report.append(f"[{label}] capture + ffmpeg h264_vaapi: OK")
+
+        Plugin.engines = engines + ffmpeg_engines  # all-GStreamer engines first
         Plugin.probe_report = report
         for line in report:
             logger.info("probe: " + line)
@@ -339,6 +595,10 @@ class Plugin:
         max_files = math.ceil(minutes * 60 / SEGMENT_SECONDS) + 3
         seg_ns = SEGMENT_SECONDS * 1_000_000_000
 
+        if engine.kind == "ffmpeg":
+            await self._start_ffmpeg(engine, enc, bdir, max_files)
+            return
+
         pipeline = (
             f"pipewiresrc do-timestamp=true ! queue max-size-buffers=8 leaky=downstream ! "
             f"{engine.postproc} ! {enc} ! h264parse config-interval=-1 ! queue ! "
@@ -372,6 +632,73 @@ class Plugin:
         Plugin.engine = engine
         Plugin.engine_desc = f"{engine.name} ({enc.split()[0]}{', ' + engine.audio_codec if use_audio else ', no audio'})"
         Plugin.audio_codec = engine.audio_codec if use_audio else None
+        Plugin.started_at = time.time()
+        Plugin.status, Plugin.error = "running", ""
+        await self._emit_status()
+
+    async def _screen_caps(self, env: dict) -> tuple[int, int]:
+        """Ask pipewiresrc once for the current screen size."""
+        rc, out = await run_cmd(
+            ["gst-launch-1.0", "-v", "pipewiresrc", "num-buffers=2", "!", "videoconvert", "!",
+             "video/x-raw,format=BGRx", "!", "fakesink"], env, timeout=15)
+        sizes = re.findall(r"width=\(int\)(\d+), height=\(int\)(\d+)", out)
+        if sizes:
+            w, h = sizes[-1]
+            return int(w), int(h)
+        logger.warning("Could not read screen size from pipewiresrc, assuming 1280x800: " + out[-300:])
+        return 1280, 800
+
+    async def _start_ffmpeg(self, engine: Engine, variant: str, bdir: Path, max_files: int):
+        """GStreamer grabs gamescope's screen (raw frames), ffmpeg encodes on the GPU."""
+        w, h = await self._screen_caps(engine.env)
+        kbps = int(Plugin.settings.get("video_bitrate_kbps", 8000))
+        use_audio = bool(Plugin.settings.get("record_audio", True)) and engine.audio_encoder
+        vf = "hwupload,scale_vaapi=format=nv12" if variant == "hwupload" else "format=nv12,hwupload"
+        gst = (
+            "gst-launch-1.0 -q pipewiresrc do-timestamp=true ! videoconvert ! "
+            f"video/x-raw,format=BGRx,width={w},height={h} ! "
+            "queue max-size-buffers=4 leaky=downstream ! fdsink fd=1 sync=false"
+        )
+        ff = [
+            "ffmpeg", "-hide_banner", "-loglevel", "warning",
+            "-vaapi_device", "/dev/dri/renderD128",
+            "-thread_queue_size", "64", "-use_wallclock_as_timestamps", "1",
+            "-f", "rawvideo", "-pix_fmt", "bgr0", "-video_size", f"{w}x{h}", "-i", "pipe:0",
+        ]
+        if use_audio:
+            monitor = await self._audio_monitor(engine.env)
+            ff += ["-thread_queue_size", "1024", "-f", "pulse", "-i", monitor]
+        ff += [
+            "-map", "0:v",
+            "-vf", vf, "-c:v", "h264_vaapi", "-b:v", f"{kbps}k", "-maxrate", f"{kbps}k",
+            "-g", "120", "-bf", "0",
+            "-force_key_frames", f"expr:gte(t,n_forced*{SEGMENT_SECONDS})",
+            "-fps_mode", "passthrough",
+        ]
+        if use_audio:
+            ff += ["-map", "1:a", "-c:a", "aac", "-b:a", "160k"]
+        ff += [
+            "-f", "segment", "-segment_time", str(SEGMENT_SECONDS), "-segment_format", "mpegts",
+            "-segment_wrap", str(max_files), f"{bdir}/seg_%05d.ts",
+        ]
+        cmd = f"{gst} | exec {' '.join(shlex.quote(a) for a in ff)}"
+        logger.info(f"Starting capture [{engine.name} / {variant}]: {cmd}")
+        try:
+            log = open(child_log_file(), "ab")
+            log.write(f"\n==== {datetime.now()} {engine.name} / {variant}\n{cmd}\n".encode())
+            log.flush()
+            Plugin.proc = await asyncio.create_subprocess_shell(
+                cmd, stdout=log, stderr=log, env=engine.env, start_new_session=True,
+            )
+            log.close()
+        except Exception as e:
+            logger.exception("Failed to launch capture")
+            Plugin.status, Plugin.error = "error", f"Could not start capture: {e}"
+            await self._emit_status()
+            return
+        Plugin.engine = engine
+        Plugin.engine_desc = f"{engine.name} ({w}x{h}, {variant}{', aac' if use_audio else ', no audio'})"
+        Plugin.audio_codec = "aac" if use_audio else None
         Plugin.started_at = time.time()
         Plugin.status, Plugin.error = "running", ""
         await self._emit_status()
@@ -553,6 +880,8 @@ class Plugin:
             "save_locations": locations,
             "default_save_dir": default_save_dir(),
             "saving": Plugin.saving,
+            "downloading": Plugin.download_msg,
+            "last_download": Plugin.last_download,
         }
 
     async def set_settings(self, patch: dict):
@@ -578,6 +907,44 @@ class Plugin:
         await self._restart()
         return await self.get_state()
 
+    async def download_gstreamer(self):
+        """Fetch missing GStreamer parts from the Deck's SteamOS repos, then switch to them.
+
+        Recording keeps running on the current engine while this downloads.
+        """
+        if Plugin.download_msg:
+            return await self.get_state()
+
+        async def progress(msg):
+            Plugin.download_msg = msg
+            await self._emit_status()
+
+        await progress("Starting download…")
+        try:
+            ok, msg = await download_components(progress)
+        except Exception as e:
+            logger.exception("download_components")
+            ok, msg = False, str(e)
+        logger.info(f"download_gstreamer: {ok} {msg}")
+        Plugin.download_msg = ""
+        Plugin.last_download = {"ok": ok, "message": msg}
+        if ok:
+            await self.retry()
+        else:
+            await self._emit_status()
+        state = await self.get_state()
+        state["download_result"] = Plugin.last_download
+        return state
+
+    async def _auto_download(self):
+        """First run only: if SteamOS lacks the all-GStreamer pieces, fetch them once."""
+        if any(e.kind == "gst" for e in Plugin.engines) or Plugin.settings.get("auto_download_done"):
+            return
+        Plugin.settings["auto_download_done"] = True
+        await self._save_settings()
+        await asyncio.sleep(5)
+        await self.download_gstreamer()
+
     async def diagnostics(self):
         await self._probe()
         lines = list(Plugin.probe_report)
@@ -585,6 +952,11 @@ class Plugin:
         lines.append(f"Status: {Plugin.status} {Plugin.error}".strip())
         if getattr(Plugin, "engine_desc", ""):
             lines.append(f"Engine: {Plugin.engine_desc}")
+        try:
+            man = json.loads((components_dir() / "manifest.json").read_text())
+            lines.append(f"Downloaded ({man.get('mode')}): " + ", ".join(f"{k} {v}" for k, v in man.get("packages", {}).items()))
+        except Exception:
+            lines.append("Downloaded GStreamer: none")
         mounts = removable_mounts()
         lines.append("Removable storage: " + (", ".join(m["mount"] for m in mounts) or "none found"))
         try:
@@ -608,7 +980,9 @@ class Plugin:
         await self._probe()
         if Plugin.settings.get("enabled", True):
             await self._start()
-        Plugin.watchdog_task = asyncio.get_event_loop().create_task(self._watchdog())
+        loop = asyncio.get_event_loop()
+        Plugin.watchdog_task = loop.create_task(self._watchdog())
+        loop.create_task(self._auto_download())
 
     async def _unload(self):
         if Plugin.watchdog_task:

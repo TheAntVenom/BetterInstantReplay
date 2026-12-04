@@ -20,16 +20,30 @@ running in the background. When something good happens, **hold the shortcut
 
 ## How it works
 
-- **Backend (`main.py`)**: runs `gst-launch-1.0` with SteamOS's own GStreamer:
-  `pipewiresrc` (gamescope's screen) → `vapostproc` → `vah264enc` (hardware
-  H.264), plus game audio from the default output's monitor. The output goes to
-  2-second MPEG-TS segments in RAM (`/dev/shm`), or on internal storage for
-  buffers over 10 minutes. Saving stitches the last N segments into an
-  `.mp4` with `ffmpeg -c copy` (no re-encode). If one pipeline fails, it falls
-  back automatically to the next encoder or setting.
-- **Frontend (`dist/index.js`)**: a hand-written ES module with no build step.
-  It listens to `SteamClient.Input.RegisterForControllerStateChanges`, times
-  the hold, plays the tick, and calls `save_clip` on the backend.
+The backend (`main.py`) keeps a rolling buffer of 2-second MPEG-TS segments in
+RAM (`/dev/shm`), or on internal storage for buffers over 10 minutes. Saving
+stitches the last N segments into an `.mp4` with `ffmpeg -c copy` (no
+re-encode). It picks the best capture method that works, in this order:
+
+1. **All GStreamer**: `pipewiresrc` (gamescope's screen) → `vapostproc` →
+   `vah264enc` (hardware H.264) → `splitmuxsink`, plus game audio.
+2. **GStreamer + ffmpeg**: GStreamer only grabs the screen, and ffmpeg
+   encodes it on the GPU (`h264_vaapi`) with AAC audio. This works with what
+   stock SteamOS 3.9 ships.
+
+Stock SteamOS 3.9 doesn't include `gst-plugins-bad` (which has the hardware
+encoder) or `gst-libav` (AAC). On first run the plugin starts with method 2,
+then downloads those two packages from the same SteamOS repositories your
+Deck uses (read from `/etc/pacman.conf`). It checks them against the
+repository's SHA-256 sums, unpacks them into the plugin's data folder, and
+switches to method 1. Nothing is installed system-wide and no root is needed.
+If the server's version doesn't match your installed GStreamer, it downloads
+the full matching GStreamer stack instead. The **Download capture parts**
+button in the panel re-runs this.
+
+The frontend (`dist/index.js`) is a hand-written ES module with no build step.
+It listens to `SteamClient.Input.RegisterForControllerStateChanges`, times
+the hold, plays the tick, and calls `save_clip` on the backend.
 
 Troubleshooting is in the plugin panel: **Run diagnostics** shows which
 capture parts SteamOS has and the last lines of the capture log, and **Show
