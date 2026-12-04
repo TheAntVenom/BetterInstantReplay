@@ -41,9 +41,15 @@ If the server's version doesn't match your installed GStreamer, it downloads
 the full matching GStreamer stack instead. The **Download capture parts**
 button in the panel re-runs this.
 
+Buttons: Steam removed `SteamClient.Input.RegisterForControllerStateChanges`
+(the reason the old Decky Recorder broke), and its replacement only reports
+input while Steam's own UI has focus. So the backend reads the Deck's built-in
+controller directly from `/dev/hidraw*` (Valve 28de:1205, state report 0x09,
+button bits at bytes 8–15) as the deck user, alongside Steam, and sends
+press/release events to the frontend.
+
 The frontend (`dist/index.js`) is a hand-written ES module with no build step.
-It listens to `SteamClient.Input.RegisterForControllerStateChanges`, times
-the hold, plays the tick, and calls `save_clip` on the backend.
+It times the hold, plays the tick, shows toasts, and calls `save_clip`.
 
 Troubleshooting is in the plugin panel: **Run diagnostics** shows which
 capture parts SteamOS has and the last lines of the capture log, and **Show

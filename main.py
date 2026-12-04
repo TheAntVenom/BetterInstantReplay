@@ -428,6 +428,116 @@ async def download_components(progress) -> tuple[bool, str]:
 
 
 # --------------------------------------------------------------------------- #
+# Button reader: the Deck's built-in controller, read straight from hidraw
+# --------------------------------------------------------------------------- #
+#
+# Steam removed SteamClient.Input.RegisterForControllerStateChanges, and the
+# replacement only reports buttons while Steam's own UI has focus. Linux lets
+# several programs read a hidraw device at once, so we read the controller's
+# state reports ourselves (as the deck user, via SteamOS's uaccess rule).
+# Report layout (from the kernel's hid-steam driver): byte 2 == 0x09 is a Deck
+# state report, bytes 8..15 are the button bits, the same numbering Steam uses.
+
+DECK_VENDOR = 0x28DE
+DECK_PRODUCTS = {0x1205}  # Steam Deck (LCD and OLED) built-in controller
+
+COMBOS = {
+    "steam_r1": (13, 2),
+    "steam_l1": (13, 3),
+    "steam_start": (13, 14),
+    "l5_r5": (15, 16),
+    "l4_r4": (41, 42),
+}
+
+
+def find_deck_hidraw() -> list[str]:
+    out = []
+    for d in sorted(Path("/sys/class/hidraw").glob("hidraw*")):
+        try:
+            uevent = (d / "device" / "uevent").read_text()
+        except Exception:
+            continue
+        m = re.search(r"HID_ID=[0-9A-Fa-f]+:0*([0-9A-Fa-f]{1,4}):0*([0-9A-Fa-f]{1,4})", uevent)
+        if m and int(m.group(1), 16) == DECK_VENDOR and int(m.group(2), 16) in DECK_PRODUCTS:
+            out.append(f"/dev/{d.name}")
+    return out
+
+
+class ButtonReader:
+    def __init__(self, on_buttons):
+        self.on_buttons = on_buttons  # called with the 64-bit button mask on every change
+        self.fds: dict[str, int] = {}
+        self.buttons = 0
+        self.active: str | None = None
+        self.errors: list[str] = []
+        self.reports = 0
+
+    def scan(self):
+        loop = asyncio.get_event_loop()
+        self.errors = []
+        paths = find_deck_hidraw()
+        for path in paths:
+            if path in self.fds:
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError as e:
+                self.errors.append(f"{path}: {e.strerror}")
+                continue
+            self.fds[path] = fd
+            loop.add_reader(fd, self._read, path, fd)
+        if not paths:
+            self.errors.append("Steam Deck controller not found in /sys/class/hidraw")
+
+    def _read(self, path: str, fd: int):
+        try:
+            data = os.read(fd, 64)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._close(path)
+            return
+        if not data:
+            self._close(path)
+            return
+        if len(data) >= 16 and data[2] == 0x09:
+            self.reports += 1
+            self.active = path
+            b = int.from_bytes(data[8:16], "little")
+            if b != self.buttons:
+                self.buttons = b
+                try:
+                    self.on_buttons(b)
+                except Exception:
+                    logger.exception("button handler")
+
+    def _close(self, path: str):
+        fd = self.fds.pop(path, None)
+        if fd is not None:
+            try:
+                asyncio.get_event_loop().remove_reader(fd)
+            except Exception:
+                pass
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+        if self.active == path:
+            self.active = None
+
+    def close(self):
+        for path in list(self.fds):
+            self._close(path)
+
+    def describe(self) -> str:
+        if self.active:
+            return f"OK ({self.active}, {self.reports} reports)"
+        if self.fds:
+            return f"opened {', '.join(self.fds)} but no controller reports yet"
+        return "NOT WORKING: " + ("; ".join(self.errors) or "not started")
+
+
+# --------------------------------------------------------------------------- #
 # Plugin
 # --------------------------------------------------------------------------- #
 
@@ -449,6 +559,9 @@ class Plugin:
     audio_codec: str | None = None
     download_msg: str = ""
     last_download: dict | None = None
+    reader: ButtonReader | None = None
+    combo_down: bool = False
+    last_debug_emit: float = 0.0
 
     # ----------------------------- settings ----------------------------- #
 
@@ -728,6 +841,11 @@ class Plugin:
         while True:
             await asyncio.sleep(3)
             try:
+                if Plugin.reader and not Plugin.reader.active:
+                    Plugin.reader.scan()  # controller reappears after sleep/resume
+            except Exception:
+                logger.exception("button reader rescan")
+            try:
                 if not Plugin.settings.get("enabled", True) or Plugin.status == "error":
                     continue
                 proc = Plugin.proc
@@ -754,6 +872,16 @@ class Plugin:
                     Plugin.failures = 0
             except Exception:
                 logger.exception("watchdog")
+
+    def _on_buttons(self, buttons: int):
+        bits = COMBOS.get(Plugin.settings.get("combo", "steam_r1"), COMBOS["steam_r1"])
+        down = all((buttons >> b) & 1 for b in bits)
+        if down != Plugin.combo_down:
+            Plugin.combo_down = down
+            asyncio.ensure_future(decky.emit("combo", down))
+        if Plugin.settings.get("debug_buttons") and buttons:
+            on = [i for i in range(64) if (buttons >> i) & 1]
+            asyncio.ensure_future(decky.emit("buttons", on))
 
     async def _emit_status(self):
         try:
@@ -864,7 +992,7 @@ class Plugin:
 
     async def get_state(self):
         segs = self._segments() if Plugin.status == "running" else []
-        locations = [{"label": "Internal: Videos/Better Instant Replay", "path": ""}]
+        locations = [{"label": "Internal storage", "path": ""}]
         for m in removable_mounts():
             locations.append({"label": m["label"], "path": str(Path(m["mount"]) / "Better Instant Replay")})
         current = Plugin.settings.get("save_dir") or ""
@@ -881,6 +1009,8 @@ class Plugin:
             "default_save_dir": default_save_dir(),
             "saving": Plugin.saving,
             "downloading": Plugin.download_msg,
+            "buttons": Plugin.reader.describe() if Plugin.reader else "not started",
+            "buttons_ok": bool(Plugin.reader and Plugin.reader.active),
             "last_download": Plugin.last_download,
         }
 
@@ -948,6 +1078,7 @@ class Plugin:
     async def diagnostics(self):
         await self._probe()
         lines = list(Plugin.probe_report)
+        lines.append("Buttons: " + (Plugin.reader.describe() if Plugin.reader else "not started"))
         lines.append(f"Running as uid {os.getuid()}, Decky {getattr(decky, 'DECKY_VERSION', '?')}")
         lines.append(f"Status: {Plugin.status} {Plugin.error}".strip())
         if getattr(Plugin, "engine_desc", ""):
@@ -981,12 +1112,19 @@ class Plugin:
         if Plugin.settings.get("enabled", True):
             await self._start()
         loop = asyncio.get_event_loop()
+        Plugin.reader = ButtonReader(self._on_buttons)
+        try:
+            Plugin.reader.scan()
+        except Exception:
+            logger.exception("button reader")
         Plugin.watchdog_task = loop.create_task(self._watchdog())
         loop.create_task(self._auto_download())
 
     async def _unload(self):
         if Plugin.watchdog_task:
             Plugin.watchdog_task.cancel()
+        if Plugin.reader:
+            Plugin.reader.close()
         await self._stop()
 
     async def _uninstall(self):

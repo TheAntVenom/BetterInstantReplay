@@ -23,7 +23,8 @@ const COMBOS = {
   steam_r1: { label: "Steam + R1", bits: [13, 2] },
   steam_l1: { label: "Steam + L1", bits: [13, 3] },
   steam_start: { label: "Steam + Start (☰)", bits: [13, 14] },
-  l5_r5: { label: "L5 + R5 (lower back buttons)", bits: [15, 16] },
+  l5_r5: { label: "L5 + R5 (lower back)", bits: [15, 16] },
+  l4_r4: { label: "L4 + R4 (upper back)", bits: [41, 42] },
 };
 
 const PER_TICK_OPTIONS = [10, 15, 30, 60, 90, 120];
@@ -205,7 +206,7 @@ function onControllerState(states) {
     const buttons = st.ulButtons;
     const ctrl = st.unControllerIndex !== undefined ? st.unControllerIndex : 0;
 
-    if (S("debug_buttons", false)) {
+    if (false) {
       const key = String(toBig(buttons));
       if (key !== lastDebugButtons) {
         lastDebugButtons = key;
@@ -264,7 +265,7 @@ function Content() {
   const st = s.settings;
   const combo = COMBOS[st.combo] || COMBOS.steam_r1;
   let statusText;
-  if (s.status === "running") statusText = `Recording · ${fmt(s.buffered_seconds)} buffered (${s.buffer_location})`;
+  if (s.status === "running") statusText = `On · ${fmt(s.buffered_seconds)} buffered`;
   else if (s.status === "error") statusText = `Error: ${s.error}`;
   else statusText = st.enabled ? "Starting…" : "Off";
 
@@ -285,7 +286,9 @@ function Content() {
       }, "Try again")),
       row(h(Field, {
         label: `Hold ${combo.label}`,
-        description: `Each second held = ${fmt(st.seconds_per_tick)} of replay (max ${fmt(st.buffer_minutes * 60)})`,
+        description: s.buttons_ok
+          ? `1 sec = ${fmt(st.seconds_per_tick)} · max ${fmt(st.buffer_minutes * 60)}`
+          : `Buttons not detected: ${s.buttons}`,
         focusable: false,
       })),
       row(h(ButtonItem, {
@@ -296,7 +299,7 @@ function Content() {
           if (res && res.ok) toast(`Saved ${res.label} clip`, res.note || "Test clip saved");
           else toast("Replay not saved", (res && res.error) || "Unknown error", 5000);
         },
-      }, s.saving ? "Saving…" : "Save last minute now")),
+      }, s.saving ? "Saving…" : "Save last minute")),
     ),
 
     h(PanelSection, { title: "Shortcut" },
@@ -307,18 +310,18 @@ function Content() {
         onChange: (o) => set({ combo: o.data }),
       })),
       row(h(DropdownItem, {
-        label: "Each second held saves",
+        label: "1 second held =",
         rgOptions: PER_TICK_OPTIONS.map((v) => ({ data: v, label: fmt(v) })),
         selectedOption: st.seconds_per_tick,
         onChange: (o) => set({ seconds_per_tick: o.data }),
       })),
       row(h(ToggleField, {
-        label: "Tick sound while holding",
+        label: "Tick sound",
         checked: !!st.tick_sound,
         onChange: (v) => { set({ tick_sound: v }); if (v) playTick(); },
       })),
       row(h(ToggleField, {
-        label: "Show length while holding",
+        label: "Show length",
         checked: !!st.hold_toasts,
         onChange: (v) => set({ hold_toasts: v }),
       })),
@@ -327,13 +330,14 @@ function Content() {
     h(PanelSection, { title: "Storage & quality" },
       row(h(DropdownItem, {
         label: "Save clips to",
+        description: (st.save_dir || s.default_save_dir).replace(/^\/home\/deck\//, "~/"),
         rgOptions: s.save_locations.map((l) => ({ data: l.path, label: l.label })),
         selectedOption: st.save_dir || "",
         onChange: (o) => set({ save_dir: o.data }),
       })),
       row(h(DropdownItem, {
-        label: "Longest replay (buffer)",
-        description: st.buffer_minutes > 10 ? "Over 10 min is buffered on internal storage" : "Buffered in RAM",
+        label: "Longest replay",
+        description: st.buffer_minutes > 10 ? "Buffer on internal SSD" : "Buffer in RAM",
         rgOptions: BUFFER_OPTIONS.map((v) => ({ data: v, label: `${v} min` })),
         selectedOption: st.buffer_minutes,
         onChange: (o) => set({ buffer_minutes: o.data }),
@@ -345,7 +349,7 @@ function Content() {
         onChange: (o) => set({ video_bitrate_kbps: o.data }),
       })),
       row(h(ToggleField, {
-        label: "Record game audio",
+        label: "Game audio",
         checked: !!st.record_audio,
         onChange: (v) => set({ record_audio: v }),
       })),
@@ -354,7 +358,7 @@ function Content() {
     h(PanelSection, { title: "Troubleshooting" },
       row(h(ToggleField, {
         label: "Show button codes",
-        description: "Toasts which buttons Steam reports",
+        description: "Toasts raw button numbers",
         checked: !!st.debug_buttons,
         onChange: (v) => set({ debug_buttons: v }),
       })),
@@ -364,7 +368,7 @@ function Content() {
       }, "Run diagnostics")),
       row(h(ButtonItem, {
         layout: "below",
-        description: "Fetches GStreamer from Valve's SteamOS package server into the plugin's folder (about 15 MB, no root)",
+
         disabled: !!s.downloading,
         onClick: async () => {
           const res = await call("download_gstreamer");
@@ -401,12 +405,24 @@ export default function () {
   refreshState();
   const statusListener = api.addEventListener("status", (s) => setState(s));
 
+  // Buttons come from the backend, which reads the Deck's controller directly.
+  const comboListener = api.addEventListener("combo", (down) => {
+    if (down && !hold) onComboDown(0);
+    else if (!down && hold) onComboUp();
+  });
+  const buttonsListener = api.addEventListener("buttons", (bits) => {
+    toast("Buttons", `bits: ${bits.join(", ")}`, 1500);
+  });
+
+  // Older Steam builds still have this API; use it too if present.
   let registration = null;
   try {
-    registration = window.SteamClient.Input.RegisterForControllerStateChanges(onControllerState);
+    const input = window.SteamClient && window.SteamClient.Input;
+    if (input && typeof input.RegisterForControllerStateChanges === "function") {
+      registration = input.RegisterForControllerStateChanges(onControllerState);
+    }
   } catch (e) {
-    console.error("[BIR] could not register for controller input", e);
-    toast("Better Instant Replay", "Could not listen for buttons on this Steam version", 6000);
+    console.error("[BIR] RegisterForControllerStateChanges failed", e);
   }
 
   return {
@@ -417,6 +433,8 @@ export default function () {
     onDismount() {
       try { registration && registration.unregister(); } catch (e) { /* ignore */ }
       api.removeEventListener("status", statusListener);
+      api.removeEventListener("combo", comboListener);
+      api.removeEventListener("buttons", buttonsListener);
       if (hold) { clearInterval(hold.timer); hold = null; setHomeButtons(true); }
     },
   };
