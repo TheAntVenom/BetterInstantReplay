@@ -1,68 +1,42 @@
-# Decky Recorder Fork
+# Better Instant Replay (ReplaySlice)
 
-Original Repo: https://github.com/marissa999/decky-recorder?tab=readme-ov-file
+A Decky Loader plugin for the Steam Deck. It keeps a rolling replay buffer
+running in the background. When something good happens, **hold the shortcut
+(Steam + R1 by default)**: every second you hold adds more replay to the clip.
 
-### Using enhanced mic noise cancellation
+- Hold 1 second → last 1 minute, hold 6 seconds → last 6 minutes (the amount
+  per second is adjustable: 10 s to 2 min).
+- A tick plays every second while you hold. Drop a 1-second `tick.ogg` into
+  `dist/assets/` to replace the built-in beep.
+- When you let go, a Steam toast tells you how long the saved clip is.
+- The clip ends when you **started** holding, so the hold itself isn't in it.
+- Save to internal storage (`~/Videos/Better Instant Replay`) or the SD card.
 
-Optionally, you can download an enhanced noise cancellation binary for better noise cancellation from <https://github.com/werman/noise-suppression-for-voice>. If you run the script below, the binary will be extracted to `/home/deck/homebrew/data/decky-recorder/librnnoise_ladspa.so`. The recorder backend will automatically check for this and will use this noise cancellation binary instead of the default cancellation if it exists.
+## Install (no store needed)
 
-```bash
-# Download gpl-3 binary for superior denoising (cannot include in this repo as gpl)
+1. Download `better-instant-replay.zip` from Releases (or run `./build.sh`).
+2. On the Deck: Decky → Settings → Developer → **Install plugin from ZIP file**
+   (enable Developer mode in Decky's General settings first).
 
-# Define the URLs and file paths
-denoise_version="1.03"
-denoise_zip_url="https://github.com/werman/noise-suppression-for-voice/releases/download/v${denoise_version}/linux-rnnoise.zip"
-denoise_zip_file_path="/home/deck/homebrew/data/decky-recorder/linux-rnnoise.zip"
-denoise_extracted_file_path="/home/deck/homebrew/data/decky-recorder/librnnoise_ladspa.so"
+## How it works
 
-wget "${denoise_zip_url}" -O "${denoise_zip_file_path}"
-unzip -j "${denoise_zip_file_path}" 'linux-rnnoise/ladspa/librnnoise_ladspa.so' -d /tmp
-mv /tmp/librnnoise_ladspa.so "${denoise_extracted_file_path}"
-```
+- **Backend (`main.py`)**: runs `gst-launch-1.0` with SteamOS's own GStreamer:
+  `pipewiresrc` (gamescope's screen) → `vapostproc` → `vah264enc` (hardware
+  H.264), plus game audio from the default output's monitor. The output goes to
+  2-second MPEG-TS segments in RAM (`/dev/shm`), or on internal storage for
+  buffers over 10 minutes. Saving stitches the last N segments into an
+  `.mp4` with `ffmpeg -c copy` (no re-encode). If one pipeline fails, it falls
+  back automatically to the next encoder or setting.
+- **Frontend (`dist/index.js`)**: a hand-written ES module with no build step.
+  It listens to `SteamClient.Input.RegisterForControllerStateChanges`, times
+  the hold, plays the tick, and calls `save_clip` on the backend.
 
-Once you do this, reopen decky recorder, restart the microphone toggle, and you should see options to change the noise reduction percentage.
+Troubleshooting is in the plugin panel: **Run diagnostics** shows which
+capture parts SteamOS has and the last lines of the capture log, and **Show
+button codes** toasts the raw button bits.
 
-### Building
-If you want to build this plugin in theory you only need to run `make init` first, fill out details in the `.env` file, and then run `make it`. You will need the following:
-- node 18 (I recommend using nvm)
-- jq
-- pnpm
-- python + pip
-- Docker
+## Credits
 
-Readme from the original author of the repo marisaa999 below:
-
-![Decky-Recorder Example Screenshot](decky-recorder-screenshot.png)
-
-This plugin is heavily based on the Recapture-Plugin for Crankshaft from Avery: https://git.sr.ht/~avery/recapture
-In particular a lot of code for the gst-launch-1.0-command itself and the additionally needed dependencies were taken from the Recapture-Plugin.
-
-https://git.sr.ht/~avery/recapture/tree/0fdbe014ec1f11bce386dc9468a760f8aed492e9/item/record.go#L19
-https://git.sr.ht/~avery/recapture/tree/0fdbe014ec1f11bce386dc9468a760f8aed492e9/item/plugin/src/index.tsx#L161
-https://git.sr.ht/~avery/recapture/tree/0fdbe014ec1f11bce386dc9468a760f8aed492e9/item/plugin/Makefile#L22
-
-This plugin was made with the decky-plugin-template (https://github.com/SteamDeckHomebrew/decky-plugin-template)
-
-Please do not judge my code, I am bad!
-
-This plugin is still in WIP.
-
-### Thanks
-- Huge huge thanks to [@safijari](https://github.com/safijari) for fully implementing Rolling Recording/Replay Mode (https://github.com/safijari/decky-recorder/tree/rolling-record)
-- [@Newbytee](https://github.com/Newbytee) for pointing out that I forgot the "-e"-option in the gst-launch-1.0-command
-- Avery for the original Recapture Plugin
-- Epictek for inspiring me to setup a proper build process (https://github.com/Epictek/DeckyStream I found out about this plugin when I was basically already done q.q)
-- [kleutzinger](https://github.com/kleutzinger) for fixing the file names and making it so it confirms with ISO_8601
-- [DerpyChap](https://github.com/DerpyChap) for adding a few audio related improvements (AAC and Stereo)
-
-### Known issues
-- It seems like long recordings (over 30 minutes) dont get saved (https://github.com/marissa999/decky-recorder/issues/2#issuecomment-1445399044)
-- It seems like starting a recording while docked and outputting to a 4k monitor causes the Deck to crash (https://github.com/marissa999/decky-recorder/issues/8)
-
-### FAQs
-#### Can I save to the SD card / some other location?
-This is not yet configurable through the plugin but yes. What you would do instead is
-1. Move your `Videos` folder to the new destination (e.g. `/run/media/mmcblk0p1`)
-2. Make a symbolic link (e.g. `ln -s /run/media/mmcblk0p1 /home/deck/Videos`)
-
-Now it'll look like there's a Videos folder on your ssd but the data will actually be in the SD card.
+Based on [decky-recorder](https://github.com/marissa999/decky-recorder) by
+marissa999 and [safijari's fork](https://github.com/safijari/decky-recorder-fork)
+(BSD-3-Clause), which built on Avery's Recapture plugin.

@@ -1,10 +1,11 @@
 {
-  "name": "Decky Recorder",
-  "author": "marissa999/safijari",
-  "flags": ["debug"],
+  "name": "Better Instant Replay",
+  "author": "ReplaySlice contributors (based on decky-recorder by marissa999 & safijari)",
+  "flags": [],
+  "api_version": 1,
   "publish": {
-    "tags": ["Capture"],
-    "description": "Record your games with Decky Recorder",
-    "image": "https://github.com/safijari/decky-recorder-fork/raw/main/decky-recorder-screenshot.png"
+    "tags": ["Capture", "Recording"],
+    "description": "Hold a button combo to save the last few minutes of gameplay. Each second you hold adds more replay.",
+    "image": ""
   }
 }

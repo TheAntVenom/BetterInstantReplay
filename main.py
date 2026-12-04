@@ -1,571 +1,625 @@
+"""
+Better Instant Replay - Decky Loader backend.
+
+Keeps a rolling replay buffer of the screen + game audio (GStreamer, hardware
+H.264 encode, 2-second MPEG-TS segments) and stitches the last N seconds into
+an .mp4 with ffmpeg when the frontend asks for a clip.
+
+Only the Python standard library and tools that ship with SteamOS are used.
+Based on decky-recorder by marissa999 / safijari (BSD-3-Clause).
+"""
+
+import asyncio
+import json
+import math
 import os
-import sys
-import traceback
-import subprocess
+import re
 import signal
 import time
 from datetime import datetime
 from pathlib import Path
-from settings import SettingsManager
-import decky_plugin
-import logging
-import shutil
-import json
 
-# Get environment variable
-settingsDir = os.environ["DECKY_PLUGIN_SETTINGS_DIR"]
+import decky
 
-import asyncio
+logger = decky.logger
 
-DEPSPATH = Path(decky_plugin.DECKY_PLUGIN_DIR) / "bin"
-if not DEPSPATH.exists():
-    DEPSPATH = Path(decky_plugin.DECKY_PLUGIN_DIR) / "backend/out"
-GSTPLUGINSPATH = DEPSPATH / "gstreamer-1.0"
+PLUGIN_SLUG = "better-instant-replay"
+SEGMENT_SECONDS = 2
+RAM_BUFFER_MAX_MINUTES = 10
+MAX_START_FAILURES = 6
 
-std_out_file_path = Path(decky_plugin.DECKY_PLUGIN_LOG_DIR) / "decky-recorder-std-out.log"
-std_out_file = open(std_out_file_path, "w")
-std_err_file = open(Path(decky_plugin.DECKY_PLUGIN_LOG_DIR) / "decky-recorder-std-err.log", "w")
+DEFAULTS = {
+    "enabled": True,
+    "combo": "steam_r1",
+    "seconds_per_tick": 60,
+    "buffer_minutes": 10,
+    "save_dir": "",  # "" = internal default folder
+    "tick_sound": True,
+    "hold_toasts": True,
+    "video_bitrate_kbps": 8000,
+    "record_audio": True,
+    "debug_buttons": False,
+}
 
-logger = decky_plugin.logger
-
-from logging.handlers import TimedRotatingFileHandler
-
-log_file = Path(decky_plugin.DECKY_PLUGIN_LOG_DIR) / "decky-recorder.log"
-log_file_handler = TimedRotatingFileHandler(log_file, when="midnight", backupCount=2)
-log_file_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
-logger.handlers.clear()
-logger.addHandler(log_file_handler)
-
-try:
-    sys.path = [str(DEPSPATH / "psutil")] + sys.path
-    import psutil
-
-    logger.info("Successfully loaded psutil")
-except Exception:
-    logger.info(traceback.format_exc())
+# Settings that need the capture pipeline restarted when they change.
+RESTART_KEYS = {"enabled", "buffer_minutes", "video_bitrate_kbps", "record_audio"}
 
 
-def find_gst_processes():
-    pids = []
-    for child in psutil.process_iter():
-        try:
-            if "Decky-Recorder" in " ".join(child.cmdline()):
-                pids.append(child.pid)
-        except psutil.NoSuchProcess:
-            pass
-    return pids
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+
+def deck_home() -> str:
+    return getattr(decky, "DECKY_USER_HOME", None) or "/home/deck"
 
 
-def in_gamemode():
-    for child in psutil.process_iter():
-        try:
-            if "gamescope-session" in " ".join(child.cmdline()):
-                return True
-        except psutil.NoSuchProcess:
-            pass
-    return False
+def default_save_dir() -> str:
+    return str(Path(deck_home()) / "Videos" / "Better Instant Replay")
 
-def get_cmd_output(cmd, log = True):
-    if log:
-        logger.info(f"Command: {cmd}")
 
-    return subprocess.getoutput(cmd).strip()
+def settings_file() -> Path:
+    return Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "settings.json"
 
-def unload_pa_modules(search_string):
-    module_list = get_cmd_output(f"pactl list short modules | grep '{search_string}' | awk '{{print $1}}'").split("\n")
-    for module_id in module_list:
-        get_cmd_output(f"pactl unload-module {module_id}")
+
+def child_log_file() -> Path:
+    return Path(decky.DECKY_PLUGIN_LOG_DIR) / "capture.log"
+
+
+def clean_env(extra: dict | None = None) -> dict:
+    """Environment for SteamOS binaries.
+
+    Decky's backend runs inside a PyInstaller bundle whose LD_LIBRARY_PATH would
+    make system tools load the wrong libraries, so we build a fresh environment.
+    """
+    env = {}
+    for key in ("PATH", "LANG", "LC_ALL"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
+    path = env.get("PATH", "")
+    if "/usr/bin" not in path.split(":"):
+        env["PATH"] = "/usr/local/bin:/usr/bin:/bin" + (":" + path if path else "")
+    uid = os.getuid()
+    run_dir = f"/run/user/{uid if uid != 0 else 1000}"
+    env["HOME"] = deck_home()
+    env["XDG_RUNTIME_DIR"] = run_dir
+    env["XDG_SESSION_TYPE"] = "wayland"
+    env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={run_dir}/bus"
+    env["PULSE_SERVER"] = f"unix:{run_dir}/pulse/native"
+    if extra:
+        env.update(extra)
+    return env
+
+
+async def run_cmd(args: list[str], env: dict, timeout: float = 15.0) -> tuple[int, str]:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env=env,
+        )
+    except FileNotFoundError:
+        return 127, f"{args[0]}: not found"
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return 124, "timed out"
+    return proc.returncode, (out or b"").decode(errors="replace")
+
+
+def fmt_duration(seconds: float) -> str:
+    seconds = int(round(seconds))
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+def safe_filename(name: str) -> str:
+    name = re.sub(r"[^\w .\-]", "", name or "", flags=re.UNICODE).strip(" .")
+    return name[:60] or "Replay"
+
+
+def removable_mounts() -> list[dict]:
+    """Mounted SD cards / USB drives under /run/media."""
+    found = []
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                dev, mnt = parts[0], parts[1].replace("\\040", " ")
+                if not mnt.startswith("/run/media/"):
+                    continue
+                kind = "SD card" if "mmcblk" in dev else "Drive"
+                found.append({"label": f"{kind}: {Path(mnt).name}", "mount": mnt})
+    except Exception:
+        logger.exception("Could not read /proc/mounts")
+    return found
+
+
+# --------------------------------------------------------------------------- #
+# Capture engines
+# --------------------------------------------------------------------------- #
+
+AAC_ENCODERS = ["avenc_aac", "fdkaacenc", "voaacenc", "faac"]
+
+
+def legacy_lib_dirs() -> list[Path]:
+    """GStreamer libraries bundled by an old Decky Recorder install, if any."""
+    out = []
+    plugins_dir = Path(getattr(decky, "DECKY_HOME", str(Path(deck_home()) / "homebrew"))) / "plugins"
+    try:
+        for p in plugins_dir.iterdir():
+            for sub in ("bin", "backend/out"):
+                d = p / sub
+                if (d / "gstreamer-1.0").is_dir():
+                    out.append(d)
+    except Exception:
+        pass
+    return out
+
+
+class Engine:
+    """One way of running the capture pipeline."""
+
+    def __init__(self, name: str, env: dict, postproc: str, encoders: list[str]):
+        self.name = name
+        self.env = env
+        self.postproc = postproc
+        self.encoders = encoders  # candidate encoder strings, best first
+        self.audio_encoder: str | None = None  # gst fragment, e.g. "avenc_aac bitrate=160000"
+        self.audio_codec: str | None = None  # "aac" / "opus"
+
+
+def encoder_variants(element: str, kbps: int) -> list[str]:
+    if element in ("vah264enc", "vah264lpenc"):
+        return [
+            f"{element} bitrate={kbps} key-int-max=60 rate-control=cbr",
+            f"{element} bitrate={kbps} key-int-max=60",
+            f"{element}",
+        ]
+    if element == "vaapih264enc":
+        return [
+            f"vaapih264enc bitrate={kbps} keyframe-period=60 rate-control=cbr",
+            f"vaapih264enc bitrate={kbps} keyframe-period=60",
+            "vaapih264enc",
+        ]
+    return [element]
+
+
+# --------------------------------------------------------------------------- #
+# Plugin
+# --------------------------------------------------------------------------- #
 
 class Plugin:
-    _recording_process = None
-    _filepath: str = None
-    _mode: str = "localFile"
-    _audioBitrate: int = 128
-    _localFilePath: str = decky_plugin.HOME + "/Videos"
-    _rollingRecordingFolder: str = "/dev/shm"
-    _rollingRecordingPrefix: str = "Decky-Recorder-Rolling"
-    _fileformat: str = "mkv"
-    _rolling: bool = False
-    _micEnabled: bool = False
-    _micGain: float = 13.0
-    _noiseReductionPercent: int = 50
-    _micSource: str = "NA"
-    _deckySinkModuleName: str = "Decky-Recording-Sink"
-    _echoCancelledAudioName: str = "Echo-Cancelled-Audio"
-    _echoCancelledMicName: str = "Echo-Cancelled-Mic"
-    _optional_denoise_binary_path= decky_plugin.HOME + "/homebrew/data/decky-recorder/librnnoise_ladspa.so"
-    _last_clip_time: float = time.time()
-    _watchdog_task = None
-    _muxer_map = {"mp4": "matroskamux", "mkv": "matroskamux", "mov": "qtmux"}
-    _wakeup_count = 1
-    _settings = None
+    settings: dict = dict(DEFAULTS)
+    proc: asyncio.subprocess.Process | None = None
+    engine: Engine | None = None
+    engines: list[Engine] = []
+    variant_index: int = 0
+    failures: int = 0
+    status: str = "stopped"
+    error: str = ""
+    started_at: float = 0.0
+    buffer_dir: Path | None = None
+    saving: bool = False
+    watchdog_task: asyncio.Task | None = None
+    probe_report: list[str] = []
+    engine_desc: str = ""
+    audio_codec: str | None = None
 
-    async def get_wakeup_count(self):
-        return self._wakeup_count
+    # ----------------------------- settings ----------------------------- #
 
-    async def set_wakeup_count(self, new_count):
-        self._wakeup_count = new_count
-
-    async def clear_rogue_gst_processes(self):
-        gst_pids = find_gst_processes()
-        curr_pid = self._recording_process.pid if self._recording_process is not None else None
-        for pid in gst_pids:
-            if pid != curr_pid:
-                logger.info(f"Killing rogue process {pid}")
-                os.kill(pid, signal.SIGKILL)
-
-    async def watchdog(self):
-        logger.info("Watchdog started")
-        while True:
-            # Try to remediate black screen when recording turned on
-            # and attempting to go into desktop mode
-            try:
-                in_gm = in_gamemode()
-                is_cap = await Plugin.is_capturing(self, verbose=False)
-                if not in_gm and is_cap:
-                    await Plugin.stop_capturing(self)
-                    await Plugin.clear_rogue_gst_processes(self)
-                std_out_lines = open(std_out_file_path, "r").readlines()
-                if std_out_lines:
-                    is_cap = is_cap and ("Freeing" not in std_out_lines[-1])
-                if not in_gm and is_cap:
-                    logger.warn("Left gamemode but recording was still running, killing capture")
-                    await Plugin.stop_capturing(self)
-                # This can be buggy due to race condition between disabling rolling and the watchdog seeing that rolling is disabled
-                elif in_gm and not is_cap and self._rolling:
-                    # Add another 2 second wait to ensure that the state is still consistent...
-                    await asyncio.sleep(2)
-                    if self._rolling:
-                        logger.warn("In gamemode but recording was not working, starting capture")
-                        await Plugin.stop_capturing(self)
-                        await Plugin.start_capturing(self)
-            except Exception:
-                logger.exception(f"watchdog exception! {Exception.message}")
-
-            # Restart recording on sleep wake up to resolve issues
-            wakeup_count = int(get_cmd_output("cat /sys/power/wakeup_count", log=False))
-            prev_wakeup_count = await Plugin.get_wakeup_count(self)
-            # The wakeup buffer increments twice before system is fully started
-            # up, so only update the buffer when wakeup count is greater than
-            # old + 1
-            if wakeup_count > prev_wakeup_count + 1:
-                    if self._rolling:
-                        # Give it a bit of buffer time to allow system to ready up
-                        await asyncio.sleep(1)
-                        logger.warn("Wakeup from sleep detected, restarting capture")
-                        await Plugin.stop_capturing(self)
-                        await Plugin.start_capturing(self)
-                    await Plugin.set_wakeup_count(self, wakeup_count)
-
-            await asyncio.sleep(2)
-
-    # Starts the capturing process
-    async def start_capturing(self, app_name: str = ""):
+    async def _load_settings(self):
+        s = dict(DEFAULTS)
         try:
-            logger.info("Starting recording")
-
-            app_name = str(app_name).replace(":", " ").replace("/", " ")
-            if app_name == "" or app_name == "null":
-                app_name = "Decky-Recorder"
-
-            muxer = Plugin._muxer_map.get(self._fileformat, "matroskamux")
-            logger.info(f"Starting recording for {self._fileformat} with mux {muxer}")
-            if await Plugin.is_capturing(self) == True:
-                logger.info("Error: Already recording")
-                return
-
-            await Plugin.clear_rogue_gst_processes(self)
-
-            os.environ["XDG_RUNTIME_DIR"] = "/run/user/1000"
-            os.environ["XDG_SESSION_TYPE"] = "wayland"
-            os.environ["HOME"] = decky_plugin.DECKY_HOME
-
-            # Start command including plugin path and ld_lib path
-            start_command = (
-                "GST_VAAPI_ALL_DRIVERS=1 GST_PLUGIN_PATH={} LD_LIBRARY_PATH={} gst-launch-1.0 -e -vvv".format(
-                    str(GSTPLUGINSPATH), str(DEPSPATH)
-                )
-            )
-
-            # Video Pipeline
-            if not self._rolling:
-                videoPipeline = f"pipewiresrc do-timestamp=true ! vaapipostproc ! queue ! vaapih264enc ! h264parse ! {muxer} name=sink !"
-            else:
-                videoPipeline = "pipewiresrc do-timestamp=true ! vaapipostproc ! queue ! vaapih264enc ! h264parse !"
-
-            cmd = "{} {}".format(start_command, videoPipeline)
-
-            # If mode is localFile
-            if self._mode == "localFile":
-                logger.info("Local File Recording")
-                dateTime = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-                if self._rolling:
-                    logger.info("Setting tmp filepath")
-                    self._filepath = (
-                        f"{self._rollingRecordingFolder}/{self._rollingRecordingPrefix}_%02d.{self._fileformat}"
-                    )
-                if not self._rolling:
-                    logger.info("Setting local filepath no rolling")
-                    self._filepath = f"{self._localFilePath}/{app_name}_{dateTime}.{self._fileformat}"
-                    fileSinkPipeline = f' filesink location="{self._filepath}.temp" '
-                else:
-                    logger.info("Setting local filepath")
-                    fileSinkPipeline = f" splitmuxsink name=sink muxer={muxer} muxer-pad-map=x-pad-map,audio=vid location={self._filepath} max-size-time=1000000000 max-files=480"
-                cmd = cmd + fileSinkPipeline
-            else:
-                logger.info(f"Mode {self._mode} does not exist")
-                return
-
-            deckyRecordingSinkExists = subprocess.run(f"pactl list sinks | grep '{self._deckySinkModuleName}'", shell=True).returncode == 0
-
-            if deckyRecordingSinkExists:
-                logger.info(f"{self._deckySinkModuleName} already exists, rebuilding sink for safety")
-                await Plugin.cleanup_decky_pa_sink(self)
-
-            await Plugin.create_decky_pa_sink(self)
-
-            cmd = (
-                cmd
-                + f' pulsesrc device="{self._deckySinkModuleName}.monitor" ! audio/x-raw, channels=2 ! audioconvert ! avenc_aac bitrate={self._audioBitrate} ! sink.audio_0'
-            )
-
-            # Starts the capture process
-            logger.info("Command: " + cmd)
-            self._recording_process = subprocess.Popen(cmd, shell=True, stdout=std_out_file, stderr=std_err_file)
-            logger.info("Recording started!")
+            if settings_file().exists():
+                s.update(json.loads(settings_file().read_text(encoding="utf-8")))
         except Exception:
-            await Plugin.stop_capturing(self)
-            logger.info(traceback.format_exc())
-        return
+            logger.exception("Could not read settings, using defaults")
+        Plugin.settings = s
 
-    # Stops the capturing process and cleans up if the mode requires
-    async def stop_capturing(self):
-        logger.info("Stopping recording")
-        if await Plugin.is_capturing(self) == False:
-            logger.info("Error: No recording process to stop")
+    async def _save_settings(self):
+        try:
+            settings_file().parent.mkdir(parents=True, exist_ok=True)
+            settings_file().write_text(json.dumps(Plugin.settings, indent=2), encoding="utf-8")
+        except Exception:
+            logger.exception("Could not save settings")
+
+    # ----------------------------- probing ------------------------------ #
+
+    async def _has_element(self, element: str, env: dict) -> bool:
+        rc, _ = await run_cmd(["gst-inspect-1.0", element], env, timeout=20)
+        return rc == 0
+
+    async def _probe(self):
+        """Find out which capture engines can work on this system."""
+        report = []
+        engines: list[Engine] = []
+
+        candidates = [("system", clean_env())]
+        for d in legacy_lib_dirs():
+            candidates.append((
+                f"legacy libs ({d.parent.name})",
+                clean_env({
+                    "GST_PLUGIN_PATH": str(d / "gstreamer-1.0"),
+                    "LD_LIBRARY_PATH": str(d),
+                    "GST_VAAPI_ALL_DRIVERS": "1",
+                    "GST_REGISTRY": str(Path(decky.DECKY_PLUGIN_RUNTIME_DIR) / "legacy-registry.bin"),
+                }),
+            ))
+
+        rc, _ = await run_cmd(["gst-launch-1.0", "--version"], clean_env())
+        report.append(f"gst-launch-1.0: {'found' if rc == 0 else 'MISSING'}")
+        rc, _ = await run_cmd(["ffmpeg", "-version"], clean_env())
+        report.append(f"ffmpeg: {'found' if rc == 0 else 'MISSING (needed to save clips)'}")
+
+        for label, env in candidates:
+            needed = ["pipewiresrc", "h264parse", "mpegtsmux", "splitmuxsink"]
+            have = {e: await self._has_element(e, env) for e in needed}
+            missing = [e for e, ok in have.items() if not ok]
+            if missing:
+                report.append(f"[{label}] missing: {', '.join(missing)}")
+                continue
+
+            audio_enc = None
+            audio_codec = None
+            if await self._has_element("pulsesrc", env):
+                for a in AAC_ENCODERS:
+                    if await self._has_element(a, env):
+                        audio_enc = f"{a} bitrate=160000" if a in ("avenc_aac", "faac", "voaacenc") else a
+                        audio_codec = "aac"
+                        break
+                if not audio_enc and await self._has_element("opusenc", env):
+                    audio_enc, audio_codec = "opusenc bitrate=128000", "opus"
+            report.append(f"[{label}] audio: {audio_enc.split()[0] if audio_enc else 'NONE (video only)'}")
+
+            # New "va" plugin (gst-plugins-bad), then old gstreamer-vaapi.
+            options = []
+            if await self._has_element("vapostproc", env):
+                for enc in ("vah264enc", "vah264lpenc"):
+                    if await self._has_element(enc, env):
+                        options.append((f"{label} / {enc}", "vapostproc", enc))
+            if await self._has_element("vaapipostproc", env) and await self._has_element("vaapih264enc", env):
+                options.append((f"{label} / vaapih264enc", "vaapipostproc", "vaapih264enc"))
+            if not options:
+                report.append(f"[{label}] no hardware H.264 encoder (vah264enc / vaapih264enc)")
+            for name, post, enc in options:
+                kbps = int(Plugin.settings.get("video_bitrate_kbps", 8000))
+                e = Engine(name, env, post, encoder_variants(enc, kbps))
+                e.audio_encoder, e.audio_codec = audio_enc, audio_codec
+                engines.append(e)
+                report.append(f"[{label}] usable encoder: {enc}")
+
+        Plugin.engines = engines
+        Plugin.probe_report = report
+        for line in report:
+            logger.info("probe: " + line)
+
+    # ----------------------------- capture ------------------------------ #
+
+    def _variants(self) -> list[tuple[Engine, str]]:
+        return [(e, enc) for e in Plugin.engines for enc in e.encoders]
+
+    async def _audio_monitor(self, env: dict) -> str:
+        rc, out = await run_cmd(["pactl", "get-default-sink"], env, timeout=5)
+        sink = out.strip().splitlines()[-1].strip() if rc == 0 and out.strip() else ""
+        return f"{sink}.monitor" if sink else "@DEFAULT_MONITOR@"
+
+    def _choose_buffer_dir(self) -> Path:
+        minutes = int(Plugin.settings.get("buffer_minutes", 10))
+        if minutes <= RAM_BUFFER_MAX_MINUTES and Path("/dev/shm").is_dir():
+            return Path("/dev/shm") / PLUGIN_SLUG
+        return Path(deck_home()) / ".cache" / PLUGIN_SLUG / "buffer"
+
+    async def _start(self):
+        if Plugin.proc and Plugin.proc.returncode is None:
             return
-        logger.info("Sending sigin")
-        proc = self._recording_process
-        self._recording_process = None
-        proc.send_signal(signal.SIGINT)
-        logger.info("Sigin sent. Waiting...")
+        variants = self._variants()
+        if not variants:
+            Plugin.status, Plugin.error = "error", "No working capture engine found. Open Diagnostics."
+            await self._emit_status()
+            return
+        if Plugin.variant_index >= len(variants):
+            Plugin.variant_index = 0
+        engine, enc = variants[Plugin.variant_index]
+
+        bdir = self._choose_buffer_dir()
+        # Clear any old buffer (ours only).
+        for old in (Path("/dev/shm") / PLUGIN_SLUG, Path(deck_home()) / ".cache" / PLUGIN_SLUG / "buffer"):
+            try:
+                for f in old.glob("seg_*.ts"):
+                    f.unlink()
+            except Exception:
+                pass
+        bdir.mkdir(parents=True, exist_ok=True)
+        Plugin.buffer_dir = bdir
+
+        minutes = int(Plugin.settings.get("buffer_minutes", 10))
+        max_files = math.ceil(minutes * 60 / SEGMENT_SECONDS) + 3
+        seg_ns = SEGMENT_SECONDS * 1_000_000_000
+
+        pipeline = (
+            f"pipewiresrc do-timestamp=true ! queue max-size-buffers=8 leaky=downstream ! "
+            f"{engine.postproc} ! {enc} ! h264parse config-interval=-1 ! queue ! "
+            f"splitmuxsink name=mux muxer=mpegtsmux send-keyframe-requests=true "
+            f"max-size-time={seg_ns} max-files={max_files} location={bdir}/seg_%05d.ts"
+        )
+        use_audio = bool(Plugin.settings.get("record_audio", True)) and engine.audio_encoder
+        if use_audio:
+            monitor = await self._audio_monitor(engine.env)
+            parse = " ! aacparse" if engine.audio_codec == "aac" else ""
+            pipeline += (
+                f" pulsesrc device={monitor} do-timestamp=true ! audio/x-raw,channels=2 ! queue ! "
+                f"audioconvert ! audioresample ! {engine.audio_encoder}{parse} ! queue ! mux.audio_0"
+            )
+
+        args = ["gst-launch-1.0", "-e"] + pipeline.split(" ")
+        logger.info(f"Starting capture [{engine.name}]: {' '.join(args)}")
         try:
-            proc.wait(timeout=10)
-            if not self._rolling:
-                # process the gstreamer output with ffmpeg again so that it can be uploaded to Twitter/X
-                logger.info("Process manual recording file with ffmpeg")
-                get_cmd_output(f'ffmpeg -i "{self._filepath}.temp" -c copy "{self._filepath}"')
-                get_cmd_output(f'rm "{self._filepath}.temp"')
-                logger.info("Process manual recording file with ffmpeg finished.")
-        except Exception:
-            logger.warn("Could not interrupt gstreamer, killing instead")
-            await Plugin.clear_rogue_gst_processes(self)
-        logger.info("Waiting finished. Recording stopped!")
+            log = open(child_log_file(), "ab")
+            log.write(f"\n==== {datetime.now()} {engine.name}\n{' '.join(args)}\n".encode())
+            log.flush()
+            Plugin.proc = await asyncio.create_subprocess_exec(
+                *args, stdout=log, stderr=log, env=engine.env, start_new_session=True,
+            )
+            log.close()
+        except Exception as e:
+            logger.exception("Failed to launch gst-launch-1.0")
+            Plugin.status, Plugin.error = "error", f"Could not start gst-launch-1.0: {e}"
+            await self._emit_status()
+            return
+        Plugin.engine = engine
+        Plugin.engine_desc = f"{engine.name} ({enc.split()[0]}{', ' + engine.audio_codec if use_audio else ', no audio'})"
+        Plugin.audio_codec = engine.audio_codec if use_audio else None
+        Plugin.started_at = time.time()
+        Plugin.status, Plugin.error = "running", ""
+        await self._emit_status()
 
-        await Plugin.cleanup_decky_pa_sink(self)
-        return
+    async def _stop(self):
+        proc = Plugin.proc
+        Plugin.proc = None
+        if proc and proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGINT)
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+        Plugin.status = "stopped"
+        await self._emit_status()
 
-    # Returns true if the plugin is currently capturing
-    async def is_capturing(self, verbose=True):
-        if verbose:
-            logger.info("Is capturing? " + str(self._recording_process is not None))
-        return self._recording_process is not None
+    async def _restart(self):
+        await self._stop()
+        Plugin.failures = 0
+        if Plugin.settings.get("enabled", True):
+            await self._start()
 
-    async def is_rolling(self):
-        logger.info(f"Is Rolling? {self._rolling}")
-        await Plugin.clear_rogue_gst_processes(self)
-        return self._rolling
+    async def _watchdog(self):
+        while True:
+            await asyncio.sleep(3)
+            try:
+                if not Plugin.settings.get("enabled", True) or Plugin.status == "error":
+                    continue
+                proc = Plugin.proc
+                if proc is None:
+                    await self._start()
+                    continue
+                if proc.returncode is not None:
+                    ran_for = time.time() - Plugin.started_at
+                    logger.warning(f"Capture exited with {proc.returncode} after {ran_for:.0f}s")
+                    Plugin.proc = None
+                    if ran_for < 10:
+                        # Failed fast: try the next encoder variant / engine.
+                        Plugin.failures += 1
+                        Plugin.variant_index += 1
+                        if Plugin.failures >= MAX_START_FAILURES or Plugin.failures >= len(self._variants()):
+                            Plugin.status = "error"
+                            Plugin.error = "Capture keeps failing to start. Open Diagnostics and send me the log."
+                            await self._emit_status()
+                            continue
+                    else:
+                        Plugin.failures = 0
+                    await self._start()
+                elif time.time() - Plugin.started_at > 10:
+                    Plugin.failures = 0
+            except Exception:
+                logger.exception("watchdog")
 
-    async def enable_rolling(self):
-        logger.info("Enable rolling was called begin")
-        # if capturing, stop that capture, then re-enable with rolling
-        if await Plugin.is_capturing(self):
-            await Plugin.stop_capturing(self)
-        self._rolling = True
-        await Plugin.start_capturing(self)
-        await Plugin.saveConfig(self)
-        logger.info("Enable rolling was called end")
-
-    async def disable_rolling(self):
-        logger.info("Disable rolling was called begin")
-        # turn rolling off ASAP to avoid race condition with watchdog
-        self._rolling = False
-        if await Plugin.is_capturing(self):
-            await Plugin.stop_capturing(self)
-        await Plugin.saveConfig(self)
+    async def _emit_status(self):
         try:
-            for path in list(Path(self._rollingRecordingFolder).glob(f"{self._rollingRecordingPrefix}*")):
-                os.remove(str(path))
-            logger.info("Deleted all files in rolling buffer")
+            await decky.emit("status", await self.get_state())
         except Exception:
-            logger.exception("Failed to delete rolling recording buffer files")
-        logger.info("Disable rolling was called end")
+            pass
 
-    async def create_decky_pa_sink(self):
-        logger.info("Making audio pipeline")
-        # Creates audio pipeline
-        audio_device_output = get_cmd_output("pactl get-default-sink")
-        # expected output: alsa_output.pci-0000_04_00.5-platform-acp5x_mach.0.HiFi__hw_acp5x_1__sink when using internal speaker
-        # bluez_output.20_74_CF_F1_C0_1E.1 when using bluetooth
-        logger.info(f"Creating {self._deckySinkModuleName}")
+    # ----------------------------- save clip ---------------------------- #
 
-        get_cmd_output(f"pactl load-module module-null-sink sink_name={self._deckySinkModuleName}")
+    def _segments(self) -> list[Path]:
+        if not Plugin.buffer_dir:
+            return []
+        segs = []
+        for p in Plugin.buffer_dir.glob("seg_*.ts"):
+            try:
+                st = p.stat()
+                if st.st_size > 0:
+                    segs.append((st.st_mtime, p))
+            except FileNotFoundError:
+                pass
+        segs.sort()
+        return [p for _, p in segs]
 
-        get_cmd_output(f"pactl load-module module-loopback source={audio_device_output}.monitor sink={self._deckySinkModuleName}")
+    def _resolve_save_dir(self) -> tuple[Path, str]:
+        """Returns (folder, note). Falls back to internal storage if the SD card is gone."""
+        chosen = (Plugin.settings.get("save_dir") or "").strip()
+        if chosen:
+            p = Path(chosen)
+            mount = next((m["mount"] for m in removable_mounts() if chosen.startswith(m["mount"])), None)
+            if chosen.startswith("/run/media/") and not mount:
+                return Path(default_save_dir()), "SD card not found, saved to internal storage"
+            try:
+                p.mkdir(parents=True, exist_ok=True)
+                if os.access(p, os.W_OK):
+                    return p, ""
+            except Exception:
+                pass
+            return Path(default_save_dir()), "Save folder not writable, saved to internal storage"
+        return Path(default_save_dir()), ""
 
-        if await Plugin.is_mic_enabled(self):
-            await Plugin.attach_mic(self)
+    async def save_clip(self, seconds: float = 60, app_name: str = "", end_offset: float = 0):
+        """Save the last `seconds` of the buffer, ending `end_offset` seconds ago.
 
-    async def cleanup_decky_pa_sink(self):
-        unload_pa_modules("Echo-Cancelled")
-        unload_pa_modules(f"{self._deckySinkModuleName}")
+        end_offset lets the clip end when the button combo was first pressed, so the
+        hold itself (tick sounds, screenshot flash) is not in the clip.
+        """
+        if Plugin.saving:
+            return {"ok": False, "error": "Still saving the previous clip"}
+        if Plugin.status != "running":
+            return {"ok": False, "error": Plugin.error or "Replay buffer is not running"}
+        Plugin.saving = True
+        list_file = None
+        try:
+            seconds = max(1.0, float(seconds))
+            end_offset = max(0.0, float(end_offset))
+            segs = self._segments()
+            # Drop segments written after the press (rounded to whole segments).
+            drop = int(end_offset // SEGMENT_SECONDS)
+            if drop and len(segs) > drop:
+                segs = segs[:-drop]
+            if not segs:
+                return {"ok": False, "error": "Replay buffer is empty, try again in a few seconds"}
+            count = min(len(segs), max(1, math.ceil(seconds / SEGMENT_SECONDS)))
+            chosen = segs[-count:]
 
-    async def get_default_mic(self):
-        return get_cmd_output("pactl get-default-source")
+            out_dir, note = self._resolve_save_dir()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y-%m-%d %H-%M-%S")
+            label = fmt_duration(count * SEGMENT_SECONDS).replace(":", "m") + "s"
+            out = out_dir / f"{safe_filename(app_name)} {stamp} ({label}).mp4"
 
-    async def is_mic_enabled(self):
-        logger.info(f"Is mic enabled? {self._micEnabled}")
-        return self._micEnabled
+            list_file = Plugin.buffer_dir / f"concat-{os.getpid()}.txt"
+            list_file.write_text("".join(f"file '{p}'\n" for p in chosen), encoding="utf-8")
+            args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy"]
+            if Plugin.audio_codec == "aac":
+                args += ["-bsf:a", "aac_adtstoasc"]
+            args += ["-movflags", "+faststart", str(out)]
+            rc, log = await run_cmd(args, clean_env(), timeout=300)
+            if rc != 0 or not out.exists():
+                logger.error(f"ffmpeg failed ({rc}): {log}")
+                return {"ok": False, "error": f"ffmpeg failed: {log.strip()[-200:]}"}
 
-    async def is_mic_attached(self):
-        is_attached = subprocess.run("pactl list modules | grep 'Echo-Cancelled'",shell=True).returncode == 0
-        logger.info(f"Is mic attached? {is_attached}")
-        return is_attached
+            duration = count * SEGMENT_SECONDS
+            rc, probe = await run_cmd(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                       "-of", "csv=p=0", str(out)], clean_env(), timeout=30)
+            try:
+                if rc == 0:
+                    duration = float(probe.strip())
+            except ValueError:
+                pass
+            logger.info(f"Saved clip {out} ({duration:.1f}s)")
+            return {"ok": True, "seconds": duration, "label": fmt_duration(duration),
+                    "path": str(out), "folder": str(out_dir), "note": note,
+                    "requested": seconds, "short": duration + SEGMENT_SECONDS < seconds}
+        except Exception as e:
+            logger.exception("save_clip failed")
+            return {"ok": False, "error": str(e)}
+        finally:
+            Plugin.saving = False
+            if list_file:
+                try:
+                    list_file.unlink()
+                except Exception:
+                    pass
 
-    async def attach_mic(self):
-        logger.info(f"Attaching Microphone {self._echoCancelledMicName}")
+    # ----------------------------- frontend API ------------------------- #
 
-        if self._micSource == "NA":
-            self._micSource = await Plugin.get_default_mic(self)
+    async def get_state(self):
+        segs = self._segments() if Plugin.status == "running" else []
+        locations = [{"label": "Internal: Videos/Better Instant Replay", "path": ""}]
+        for m in removable_mounts():
+            locations.append({"label": m["label"], "path": str(Path(m["mount"]) / "Better Instant Replay")})
+        current = Plugin.settings.get("save_dir") or ""
+        if current and not any(l["path"] == current for l in locations):
+            locations.append({"label": f"(not mounted) {current}", "path": current})
+        return {
+            "settings": Plugin.settings,
+            "status": Plugin.status,
+            "error": Plugin.error,
+            "engine": getattr(Plugin, "engine_desc", ""),
+            "buffered_seconds": len(segs) * SEGMENT_SECONDS,
+            "buffer_location": "RAM" if Plugin.buffer_dir and str(Plugin.buffer_dir).startswith("/dev/shm") else "disk",
+            "save_locations": locations,
+            "default_save_dir": default_save_dir(),
+            "saving": Plugin.saving,
+        }
 
-        # check if the user has downloaded the optional noise cancellation binary
-        if await Plugin.enhanced_noise_binary_exists(self):
-            # attached echo cancelled mic
+    async def set_settings(self, patch: dict):
+        changed = {k for k, v in (patch or {}).items() if k in DEFAULTS and Plugin.settings.get(k) != v}
+        for k in changed:
+            Plugin.settings[k] = patch[k]
+        await self._save_settings()
+        if "video_bitrate_kbps" in changed:
+            await self._probe()
+        if changed & RESTART_KEYS:
+            Plugin.variant_index = 0
+            Plugin.status, Plugin.error = "stopped", ""
+            if Plugin.settings.get("enabled", True):
+                await self._restart()
+            else:
+                await self._stop()
+        return await self.get_state()
 
-            get_cmd_output(f"pactl load-module module-null-sink sink_name={self._echoCancelledMicName} rate=48000")
+    async def retry(self):
+        Plugin.variant_index, Plugin.failures = 0, 0
+        Plugin.status, Plugin.error = "stopped", ""
+        await self._probe()
+        await self._restart()
+        return await self.get_state()
 
-            get_cmd_output(f"pactl load-module module-ladspa-sink sink_name={self._echoCancelledMicName}_raw_in sink_master={self._echoCancelledMicName} label=noise_suppressor_mono plugin={self._optional_denoise_binary_path} control={self._noiseReductionPercent},20,0,0,0")
+    async def diagnostics(self):
+        await self._probe()
+        lines = list(Plugin.probe_report)
+        lines.append(f"Running as uid {os.getuid()}, Decky {getattr(decky, 'DECKY_VERSION', '?')}")
+        lines.append(f"Status: {Plugin.status} {Plugin.error}".strip())
+        if getattr(Plugin, "engine_desc", ""):
+            lines.append(f"Engine: {Plugin.engine_desc}")
+        mounts = removable_mounts()
+        lines.append("Removable storage: " + (", ".join(m["mount"] for m in mounts) or "none found"))
+        try:
+            tail = child_log_file().read_bytes()[-1500:].decode(errors="replace")
+            lines.append("--- capture log (last lines) ---")
+            lines += [l for l in tail.splitlines() if l.strip()][-12:]
+        except Exception:
+            lines.append("No capture log yet")
+        return "\n".join(lines)
 
-            # This module cannot use @DEFAULT_SOURCE@, don't know why
-            get_cmd_output(f"pactl load-module module-loopback source={self._micSource} sink={self._echoCancelledMicName}_raw_in channels=1 source_dont_move=true sink_dont_move=true")
-
-            get_cmd_output(f"pactl set-source-volume {self._echoCancelledMicName}.monitor {self._micGain}db")
-
-            get_cmd_output(f"pactl load-module module-loopback source={self._echoCancelledMicName}.monitor sink={self._deckySinkModuleName}")
-        else:
-            audio_device_output = get_cmd_output("pactl get-default-sink")
-
-            get_cmd_output(f"pactl load-module module-echo-cancel use_master_format=1 source_master={self._micSource} sink_master={audio_device_output} source_name={self._echoCancelledMicName} sink_name={self._echoCancelledAudioName} aec_method='webrtc' aec_args='analog_gain_control=0 digital_gain_control=1'")
-            get_cmd_output(f"pactl set-source-volume Echo-Cancelled-Mic {self._micGain}db")
-            get_cmd_output(f"pactl load-module module-loopback source={self._echoCancelledMicName} sink={self._deckySinkModuleName}")
-            get_cmd_output(f"pactl load-module module-loopback source={self._echoCancelledAudioName}.monitor sink={self._deckySinkModuleName}")
-
-    async def detach_mic(self):
-        logger.info(f"Detaching Microphone {self._echoCancelledMicName}")
-        unload_pa_modules("Echo-Cancelled")
-
-    async def enable_microphone(self):
-        logger.info("Enable microphone")
-        if await Plugin.is_capturing(self):
-            if not await Plugin.is_mic_attached(self):
-                await Plugin.attach_mic(self)
-        self._micEnabled = True
-        await Plugin.saveConfig(self)
-        logger.info("Enable mic was called end")
-
-    async def disable_microphone(self):
-        logger.info("Disable microphone")
-        # if capturing, stop that capture, then re-enable with rolling
-        if await Plugin.is_capturing(self):
-            if await Plugin.is_mic_attached(self):
-                await Plugin.detach_mic(self)
-        self._micEnabled = False   
-        await Plugin.saveConfig(self)
-        logger.info("Disable mic was called end")
-    
-    async def get_mic_gain(self):
-        return self._micGain
-
-    async def update_mic_gain(self, new_gain: float):
-        self._micGain = float(new_gain)
-        if await Plugin.is_capturing(self):
-            if await Plugin.is_mic_attached(self):
-                get_cmd_output(f"pactl set-source-volume Echo-Cancelled-Mic {self._micGain}db")
-        await Plugin.saveConfig(self)
-
-    async def enhanced_noise_binary_exists(self):
-        return os.path.exists(self._optional_denoise_binary_path)
-
-    async def get_noise_reduction_percent(self):
-        return self._noiseReductionPercent
-
-    async def update_noise_reduction_percent(self, new_percent: int):
-        logger.info(f"Updating noise reduction percent {new_percent}")
-        self._noiseReductionPercent = int(new_percent)
-        if await Plugin.is_capturing(self):
-            if await Plugin.is_mic_enabled(self):
-                await Plugin.detach_mic(self)
-                await Plugin.attach_mic(self)
-        await Plugin.saveConfig(self)
-
-    async def get_mic_source(self):
-        return self._micSource
-
-    async def get_mic_sources(self):
-        logger.info(f"Getting available mic sources")
-        raw_sources = get_cmd_output("pactl list short sources | awk '{print $2}'").split("\n")
-        default_source = await Plugin.get_default_mic(self)
-        sources_json = [{"data": f"{default_source}", "label": "Default Mic"}]
-        for source in raw_sources:
-            # Stop recursive pointing
-            if "Echo" not in source and "monitor" not in source and "Decky" not in source and source != default_source:
-                sources_json.append({"data": source, "label": source})
-
-        logger.info(json.dumps(sources_json))
-        return json.dumps(sources_json)
-
-    async def set_mic_source(self, new_mic_source: str):
-        logger.info(f"Setting new mic source: {new_mic_source}")
-        self._micSource = new_mic_source
-        if await Plugin.is_capturing(self):
-            if await Plugin.is_mic_enabled(self):
-                await Plugin.detach_mic(self)
-                await Plugin.attach_mic(self)
-
-    # Sets the current mode, supported modes are: localFile
-    async def set_current_mode(self, mode: str):
-        logger.info("New mode: " + mode)
-        self._mode = mode
-
-    # Gets the current mode
-    async def get_current_mode(self):
-        logger.info("Current mode: " + self._mode)
-        return self._mode
-
-    # Sets audio bitrate
-    async def set_audio_bitrate(self, audioBitrate: int):
-        logger.info(f"New audio bitrate: {audioBitrate}")
-        self._audioBitrate = audioBitrate
-
-    # Gets the audio bitrate
-    async def get_audio_bitrate(self):
-        logger.info("Current audio bitrate: " + self._audioBitrate)
-        return self._audioBitrate
-
-    # Sets local FilePath
-    async def set_local_filepath(self, localFilePath: str):
-        logger.info("New local filepath: " + localFilePath)
-        self._localFilePath = localFilePath
-        await Plugin.saveConfig(self)
-
-    # Gets the local FilePath
-    async def get_local_filepath(self):
-        logger.info("Current local filepath: " + self._localFilePath)
-        return self._localFilePath
-
-    # Sets local file format
-    async def set_local_fileformat(self, fileformat: str):
-        logger.info("New local file format: " + fileformat)
-        self._fileformat = fileformat
-        await Plugin.saveConfig(self)
-
-    # Gets the file format
-    async def get_local_fileformat(self):
-        logger.info("Current local file format: " + self._fileformat)
-        return self._fileformat
-
-    async def loadConfig(self):
-        logger.info("Loading settings from: {}".format(os.path.join(settingsDir, "decky-loader-settings.json")))
-        ### TODO: IMPLEMENT ###
-        self._settings = SettingsManager(name="decky-loader-settings", settings_directory=settingsDir)
-        self._settings.read()
-        self._mode = "localFile"
-        self._audioBitrate = 192000
-
-        self._localFilePath = self._settings.getSetting("output_folder", decky_plugin.DECKY_HOME + "/Videos")
-        self._fileformat = self._settings.getSetting("format", "mkv")
-        self._rolling = self._settings.getSetting("rolling", False)
-        self._micEnabled = self._settings.getSetting("mic_enabled", False)
-        self._micGain = self._settings.getSetting("mic_gain", 13.0)
-        self._noiseReductionPercent = self._settings.getSetting("noise_reduction_percent", 50.0)
-
-        # Need this for initialization only honestly
-        await Plugin.saveConfig(self)
-        return
-
-    async def saveConfig(self):
-        logger.info("Saving config")
-        self._settings.setSetting("format", self._fileformat)
-        self._settings.setSetting("output_folder", self._localFilePath)
-        self._settings.setSetting("rolling", self._rolling)
-        self._settings.setSetting("mic_enabled", self._micEnabled)
-        self._settings.setSetting("mic_gain", self._micGain)
-        self._settings.setSetting("noise_reduction_percent", self._noiseReductionPercent )
-
-        return
+    # ----------------------------- lifecycle ---------------------------- #
 
     async def _main(self):
-        loop = asyncio.get_event_loop()
-        self._watchdog_task = loop.create_task(Plugin.watchdog(self))
-        await Plugin.loadConfig(self)
-        if await Plugin.is_rolling(self):
-            # Prevent bug where pulseaudio is not yet ready on fresh restart
-            logger.info("Waiting 5 seconds before starting Decky Recorder")
-            await asyncio.sleep(5)
-            await Plugin.start_capturing(self)
-        return
+        await self._load_settings()
+        try:
+            child_log_file().parent.mkdir(parents=True, exist_ok=True)
+            if child_log_file().exists() and child_log_file().stat().st_size > 2_000_000:
+                child_log_file().unlink()
+        except Exception:
+            pass
+        await self._probe()
+        if Plugin.settings.get("enabled", True):
+            await self._start()
+        Plugin.watchdog_task = asyncio.get_event_loop().create_task(self._watchdog())
 
     async def _unload(self):
-        logger.info("Unload was called")
-        if await Plugin.is_capturing(self) == True:
-            logger.info("Cleaning up")
-            await Plugin.stop_capturing(self)
-            await Plugin.saveConfig(self)
-        return
+        if Plugin.watchdog_task:
+            Plugin.watchdog_task.cancel()
+        await self._stop()
 
-    async def save_rolling_recording(self, clip_duration: float = 30.0, app_name: str = ""):
-        app_name = str(app_name).replace(":", " ").replace("/", " ")
-        if app_name == "" or app_name == "null":
-            app_name = "Decky-Recorder"
-        clip_duration = int(clip_duration)
-        logger.info("Called save rolling function")
-
-        if not await Plugin.is_capturing(self):
-            logger.warn("Tried to capture recording, but capture was not started!")
-            await Plugin.start_capturing(self)
-            return -1
-
-        if time.time() - self._last_clip_time < 2:
-            logger.info("Too early to record another clip")
-            return 0
-        try:
-            clip_duration = float(clip_duration)
-            files = list(Path(self._rollingRecordingFolder).glob(f"{self._rollingRecordingPrefix}*.{self._fileformat}"))
-            times = [os.path.getctime(p) for p in files]
-            ft = sorted(zip(files, times), key=lambda x: -x[1])
-            max_time = time.time()
-            files_to_stitch = []
-            actual_dur = 0.0
-            for f, ftime in ft:
-                if max_time - ftime <= clip_duration:
-                    actual_dur = max_time - ftime
-                    files_to_stitch.append(f)
-            with open(self._rollingRecordingFolder + "/files", "w") as ff:
-                for f in reversed(files_to_stitch):
-                    ff.write(f"file {str(f)}\n")
-
-            dateTime = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            ffmpeg = subprocess.Popen(
-                f'ffmpeg -hwaccel vaapi -hwaccel_output_format vaapi -vaapi_device /dev/dri/renderD128 -f concat -safe 0 -i {self._rollingRecordingFolder}/files -c copy "{self._localFilePath}/{app_name}-{clip_duration}s-{dateTime}.{self._fileformat}"',
-                shell=True,
-                stdout=std_out_file,
-                stderr=std_err_file,
-            )
-            ffmpeg.wait()
-            os.remove(self._rollingRecordingFolder + "/files")
-            self._last_clip_time = time.time()
-            logger.info("finish save rolling function")
-            return int(actual_dur)
-        except Exception:
-            logger.info(traceback.format_exc())
-        return -1
+    async def _uninstall(self):
+        for d in (Path("/dev/shm") / PLUGIN_SLUG, Path(deck_home()) / ".cache" / PLUGIN_SLUG):
+            try:
+                for f in d.rglob("*"):
+                    if f.is_file():
+                        f.unlink()
+            except Exception:
+                pass
