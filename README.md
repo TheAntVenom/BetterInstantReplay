@@ -11,6 +11,15 @@ running in the background. When something good happens, **hold the shortcut
 - When you let go, a Steam toast tells you how long the saved clip is.
 - The clip ends when you **started** holding, so the hold itself isn't in it.
 - Save to internal storage (`~/Videos/Better Instant Replay`) or the SD card.
+- Optional microphone recording, saved as its own audio track (game audio is
+  track 1, the mic is track 2), so you can mute or edit it separately. Pick
+  which mic in the panel.
+- **View clips** opens a full-screen Clips page in Gaming Mode: thumbnails of
+  every clip (internal and SD card), a preview player with Game / Mic / Both
+  audio, favorites and delete. Favoriting moves a clip into a `Favorites`
+  subfolder of its clip folder, and unfavoriting moves it back, so you can
+  manage them in any file manager. The backend serves clips to it from a small web server on
+  `127.0.0.1` (random port and token, clip folders only).
 
 ## Install (no store needed)
 
