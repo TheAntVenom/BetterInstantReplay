@@ -20,16 +20,27 @@ running in the background. When something good happens, **hold the shortcut
   length faster.
 - **View clips** opens a full-screen Clips page in Gaming Mode: thumbnails of
   every clip (internal and SD card), a preview player with Game / Mic / Both
-  audio and full screen, favorites and delete. Favoriting moves a clip into a `Favorites`
+  audio and full screen, favorites and a Recycle Bin. Favoriting moves a clip into a `Favorites`
   subfolder of its clip folder, and unfavoriting moves it back, so you can
   manage them in any file manager. **Trim** cuts a clip without re-encoding
   (a stream copy, every audio track kept, seconds even for long clips): the
   start snaps to the keyframe before it so the cut is clean, the end can be any
   frame. The trim is saved as `<name> (trim).mp4`, or replaces the original if
-  you tick "Discard original". **Edit** renames a clip, picks its thumbnail
-  from any frame (remembered in the plugin's `thumbnails.json`, never written
-  into the clip), and holds Delete. The backend serves clips to it from a small web server on
+  you tick "Discard original" (the original then goes to the Recycle Bin, or is
+  deleted, your choice). **Edit** renames a clip and picks its thumbnail from
+  any frame (remembered in the plugin's `thumbnails.json`, never written into
+  the clip).
+- **Recycle** moves a clip into a `Recycle Bin` subfolder of its clip folder
+  (one per drive). **Showing: Recycle Bin** lists them, with **Restore** (back
+  where it came from, favorites back into `Favorites`), **Delete** for good,
+  and **Delete all**. Clips are only ever deleted from there, and the plugin
+  never empties the bin by itself. The backend serves clips to the page from a small web server on
   `127.0.0.1` (random port and token, clip folders only).
+- **Sleep:** the replay buffer survives putting the Deck to sleep. On waking,
+  recording carries on and a saved clip can reach back past the sleep: the
+  part before it and the part after are joined (the sleep itself isn't in the
+  clip or counted in the buffer length). A Deck that runs completely out of
+  battery loses the buffer, since it lives in RAM.
 
 ## Install (no store needed)
 

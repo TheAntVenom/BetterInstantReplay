@@ -667,19 +667,21 @@ const q = (clip) => `p=${encodeURIComponent(clip.path)}`;
 
 // A confirm dialog whose OK runs only once: the dialog closes on the first press and
 // further presses are ignored (on the Deck it could stay open and accept several).
-function confirmOnce(props, action, children) {
+function confirmOnce(props, action, children, middle) {
   let used = false;
   let handle = null;
   const close = () => { try { if (handle && handle.Close) handle.Close(); } catch (e) { /* already closed */ } };
+  const once = (fn) => () => {
+    if (used) return;
+    used = true;
+    close();
+    fn();
+  };
   handle = showModal(h(ConfirmModal, {
     bDestructiveWarning: true,
     ...props,
-    onOK: () => {
-      if (used) return;
-      used = true;
-      close();
-      action();
-    },
+    onOK: once(action),
+    ...(middle ? { onMiddleButton: once(middle) } : {}),
   }, children));
 }
 
@@ -703,7 +705,7 @@ New name (the .mp4 is added for you):`,
 
 function confirmDelete(clip, after) {
   confirmOnce({
-    strTitle: "Delete this clip?",
+    strTitle: "Delete this clip for good?",
     strDescription: `${clip.name}\n\nThis can't be undone.`,
     strOKButtonText: "Delete",
     strCancelButtonText: "Cancel",
@@ -722,6 +724,45 @@ function confirmDelete(clip, after) {
       toast("Clip not deleted", (r && r.error) || "Unknown error", 5000);
     }
   });
+}
+
+// Recycle: the clip moves into its folder's Recycle Bin (no question, no toast: it can be restored).
+async function recycleClip(clip, after) {
+  if (after && after.before) after.before();
+  let r;
+  try {
+    r = await call("recycle_clip", clip.path);
+  } catch (e) {
+    r = { ok: false, error: String(e) };
+  }
+  if (r && r.ok) {
+    blip([660, 440]); // a falling two-tone instead of a toast (like favorites)
+    if (after && after.done) after.done();
+  } else if (!(r && r.busy)) {
+    toast("Clip not recycled", (r && r.error) || "Unknown error", 5000);
+  }
+}
+
+// Restore: back where it came from (a favorite goes back to Favorites).
+async function restoreClip(clip, after) {
+  if (after && after.before) after.before();
+  let r;
+  try {
+    r = await call("restore_clip", clip.path);
+  } catch (e) {
+    r = { ok: false, error: String(e) };
+  }
+  if (r && r.ok) {
+    blip([440, 660]);
+    toast("Clip restored", r.favorite ? `${clip.name} · back in ★ Favorites` : clip.name, 2500);
+    if (after && after.done) after.done();
+  } else if (!(r && r.busy)) {
+    toast("Clip not restored", (r && r.error) || "Unknown error", 5000);
+  }
+}
+
+function sizeText(bytes) {
+  return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.max(0, Math.round(bytes / 1024 ** 2))} MB`;
 }
 
 // Gaming Mode keeps Steam's top bar (~40px) and bottom button-hint bar (~50px)
@@ -942,6 +983,8 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
   }, []);
 
   const v = () => video.current;
+  // Stop playing before the file moves or goes (recycle / restore / delete).
+  const unload = () => { const x = v(); if (x) { x.pause(); x.removeAttribute("src"); x.load(); } };
   const toggle = () => {
     const x = v(); if (!x) return;
     if (seekResume.current) { seekResume.current = false; setPaused(true); return; } // pause during a skip
@@ -1192,7 +1235,7 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
     seekTo(t.start, true);
   };
   const saving = useRef(false); // one save at a time, whatever gets pressed
-  const doSave = async () => {
+  const doSave = async (original) => { // original: "recycle" / "delete" when replacing it
     const t = trim; if (!t || saving.current) return;
     saving.current = true;
     const x = v();
@@ -1201,7 +1244,7 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
     setTrimBusy("Saving…");
     let r;
     try {
-      r = await call("trim_clip", clip.path, t.start, t.end, discard);
+      r = await call("trim_clip", clip.path, t.start, t.end, discard ? original : false);
     } catch (e) {
       r = { ok: false, error: String(e) };
     }
@@ -1209,7 +1252,7 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
     setTrimBusy("");
     if (!r || !r.ok) { toast("Trim not saved", (r && r.error) || "Unknown error", 5000); return; }
     blip([660, 880, 1100]);
-    toast("Trim saved", `${clock(r.clip.duration)} · ${r.replaced ? "original replaced" : r.clip.name}`, 3500);
+    toast("Trim saved", `${clock(r.clip.duration)} · ${r.recycled ? "original moved to the Recycle Bin" : r.replaced ? "original deleted" : r.clip.name}`, 3500);
     onOpen({ ...r.clip, location: clip.location });
   };
   const saveTrim = () => {
@@ -1217,10 +1260,12 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
     if (!discard) return doSave();
     confirmOnce({
       strTitle: "Replace the original?",
-      strDescription: `${clip.name}\n\nEverything outside the selection will be gone for good.`,
-      strOKButtonText: "Trim and replace",
+      strDescription: `${clip.name}\n\nThe trimmed clip takes its place. Recycle the original (you can restore it from the Recycle Bin), or delete it for good?`,
+      strOKButtonText: "Recycle",
+      strMiddleButtonText: "Delete",
       strCancelButtonText: "Cancel",
-    }, doSave);
+      bDestructiveWarning: false,
+    }, () => doSave("recycle"), undefined, () => doSave("delete"));
   };
   const pct = (t) => `${dur ? Math.max(0, Math.min(100, (t / dur) * 100)) : 0}%`;
 
@@ -1304,7 +1349,7 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
       hasMic && pbtn({ onClick: () => setMode(nextMode[mode]), style: { width: "116px" } }, `Audio: ${modeLabel[mode]}`),
       pbtn({ onClick: () => (full ? exitFull() : enterFull()), style: { width: "44px", padding: "6px 0" } },
         h(SvgIcon, { d: full ? ICON_UNFULL : ICON_FULL })),
-      !trim && !editing && !full && pbtn({
+      !trim && !editing && !full && !clip.recycled && pbtn({
         style: { width: "44px", padding: "6px 0", fontSize: "20px", color: clip.favorite ? "#ffc82c" : "#8b929a" },
         onClick: async () => {
           const x = v();
@@ -1314,16 +1359,20 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
         },
       }, "★"), // gold when it's a favorite, grey when not
       trim && pbtn({ onClick: playSelection }, "▶ Play selection"),
-      !trim && !editing && !full && pbtn({
+      !trim && !editing && !full && !clip.recycled && pbtn({
         disabled: !!trimBusy,
         onClick: enterTrim,
       }, trimBusy ? "Loading…" : "✂ Trim"),
-      !trim && !editing && !full && pbtn({ onClick: enterEdit }, "✎ Edit"),
-      !trim && !editing && !full && pbtn({
-        onClick: () => confirmDelete(clip, {
-          before: () => { const x = v(); if (x) { x.pause(); x.removeAttribute("src"); x.load(); } },
-          done: onDeleted,
-        }),
+      !trim && !editing && !full && !clip.recycled && pbtn({ onClick: enterEdit }, "✎ Edit"),
+      // Outside the bin: Recycle. In the bin: Restore, and Delete for good.
+      !trim && !editing && !full && !clip.recycled && pbtn({
+        onClick: () => recycleClip(clip, { before: unload, done: onDeleted }),
+      }, "Recycle"),
+      !trim && !editing && !full && clip.recycled && pbtn({
+        onClick: () => restoreClip(clip, { before: unload, done: onDeleted }),
+      }, "Restore"),
+      !trim && !editing && !full && clip.recycled && pbtn({
+        onClick: () => confirmDelete(clip, { before: unload, done: onDeleted }),
         style: { width: "44px", padding: "6px 0" },
       }, h(TrashIcon, null)),
       !trim && !editing && !full && pbtn({ onClick: onClose }, "Close"),
@@ -1360,7 +1409,7 @@ function ClipsPage() {
   const [data, setData] = useState(null); // { base, clips }
   const [error, setError] = useState("");
   const [playing, setPlaying] = useState(null); // { clip, id }
-  const [favsOnly, setFavsOnly] = useState(false);
+  const [view, setView] = useState("all"); // "all" | "favs" | "bin"
 
   const load = async () => {
     try {
@@ -1372,8 +1421,26 @@ function ClipsPage() {
   };
   useEffect(() => { load(); }, []);
 
-  const shown = data && data.clips ? data.clips.filter((c) => !favsOnly || c.favorite) : [];
-  const nFavs = data && data.clips ? data.clips.filter((c) => c.favorite).length : 0;
+  const all = data && data.clips ? data.clips : [];
+  const binned = all.filter((c) => c.recycled);
+  const kept = all.filter((c) => !c.recycled);
+  const shown = view === "bin" ? binned : view === "favs" ? kept.filter((c) => c.favorite) : kept;
+  const nFavs = kept.filter((c) => c.favorite).length;
+  const binSize = binned.reduce((n, c) => n + (c.size || 0), 0);
+  const nextView = { all: "favs", favs: "bin", bin: "all" };
+  const viewLabel = { all: "Showing: All clips", favs: "Showing: ★ Favorites", bin: "Showing: Recycle Bin" };
+  const emptyBin = () => confirmOnce({
+    strTitle: "Empty the Recycle Bin?",
+    strDescription: `${binned.length} clip${binned.length === 1 ? "" : "s"} (${sizeText(binSize)}) will be deleted for good. This can't be undone.`,
+    strOKButtonText: "Delete all",
+    strCancelButtonText: "Cancel",
+  }, async () => {
+    let r;
+    try { r = await call("empty_recycle_bin"); } catch (e) { r = { ok: false, error: String(e) }; }
+    if (r && r.ok) toast("Recycle Bin emptied", `${r.count} clip${r.count === 1 ? "" : "s"} deleted (${sizeText(r.size)})${r.failed ? `, ${r.failed} still in use` : ""}`, 3500);
+    else toast("Recycle Bin not emptied", (r && r.error) || "Unknown error", 5000);
+    load();
+  });
 
   let body;
   if (error) body = h("div", null, `Couldn't list clips: ${error}`);
@@ -1390,9 +1457,11 @@ function ClipsPage() {
       onOpen: (c) => { setPlaying({ clip: c, id: ++openCount }); load(); },
     });
   } else if (!shown.length) {
-    body = h("div", null, favsOnly
-      ? "No favorites yet. Press ☰ on a clip, or the ★ in the player."
-      : "No clips yet. Hold the shortcut in a game to save one.");
+    body = h("div", null, view === "bin"
+      ? "The Recycle Bin is empty. Recycled clips wait here until you delete them."
+      : view === "favs"
+        ? "No favorites yet. Press ☰ on a clip, or the ★ in the player."
+        : "No clips yet. Hold the shortcut in a game to save one.");
   } else {
     body = h(Focusable, { className: "bir-grid", onCancel: navigateBack, onCancelActionDescription: "Back" },
       shown.map((c) => h(Focusable, {
@@ -1400,10 +1469,13 @@ function ClipsPage() {
         className: "bir-tile",
         onActivate: () => setPlaying({ clip: c, id: ++openCount }),
         onOKActionDescription: "Play",
-        onSecondaryButton: () => confirmDelete(c, { done: load }),
-        onSecondaryActionDescription: "Delete",
-        onOptionsButton: async () => { if (await toggleFavorite(c)) load(); },
-        onOptionsActionDescription: c.favorite ? "Unfavorite" : "Favorite",
+        onSecondaryButton: () => (c.recycled ? confirmDelete(c, { done: load }) : recycleClip(c, { done: load })),
+        onSecondaryActionDescription: c.recycled ? "Delete" : "Recycle",
+        onOptionsButton: async () => {
+          if (c.recycled) restoreClip(c, { done: load });
+          else if (await toggleFavorite(c)) load();
+        },
+        onOptionsActionDescription: c.recycled ? "Restore" : c.favorite ? "Unfavorite" : "Favorite",
       },
         h("img", { className: "bir-thumb", loading: "lazy", src: `${data.base}/thumb?${q(c)}&v=${c.thumb == null ? "d" : c.thumb}` }),
         h("div", { className: "bir-name" }, c.favorite && h("span", { className: "bir-star" }, "★ "), c.name),
@@ -1418,11 +1490,12 @@ function ClipsPage() {
     h("style", null, CLIPS_CSS),
     !playing && h("div", { className: "bir-head" },
       h("div", { style: { fontSize: "24px", fontWeight: "bold" } }, "Clips"),
-      data && data.clips && h("div", { style: { color: "#8b929a" } }, `${data.clips.length} saved · ${nFavs} ★`),
+      data && data.clips && h("div", { style: { color: "#8b929a" } },
+        `${kept.length} saved · ${nFavs} ★ · ${binned.length} in Recycle Bin${binned.length ? ` (${sizeText(binSize)})` : ""}`),
       h(Focusable, { style: { marginLeft: "auto", display: "flex", gap: "6px" }, "flow-children": "horizontal" },
         btn({ onClick: load }, "⟳ Refresh"),
-        btn({ onClick: () => setFavsOnly(!favsOnly), style: { flex: "none", width: "190px" } },
-          favsOnly ? "Showing: ★ Favorites" : "Showing: All clips"),
+        view === "bin" && btn({ onClick: emptyBin, disabled: !binned.length, style: { flex: "none" } }, "Delete all"),
+        btn({ onClick: () => setView(nextView[view]), style: { flex: "none", width: "200px" } }, viewLabel[view]),
       ),
     ),
     body,

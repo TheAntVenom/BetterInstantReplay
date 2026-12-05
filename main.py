@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import subprocess
 import threading
@@ -32,6 +33,11 @@ logger = decky.logger
 
 PLUGIN_SLUG = "better-instant-replay"
 SEGMENT_SECONDS = 2
+# Buffer kept from before each sleep lives in numbered folders here (inside the buffer folder).
+PARTS_DIR = "parts"
+# The Deck counts as having slept when the clock that keeps running during sleep gets
+# this many seconds ahead of the one that stops.
+SLEEP_GAP = 2.0
 # Engine 2 stamps its audio this much later than it really is, and saving shifts it back.
 # ffmpeg keeps its outputs in step: when the video is more than ~0.1 s ahead of an audio
 # track it stops reading the video, and the screen grab drops the frames that pile up. Game
@@ -604,6 +610,7 @@ class ButtonReader:
 # never blocks the plugin's event loop.
 
 FAVORITES = "Favorites"  # subfolder of each clip folder
+RECYCLE = "Recycle Bin"  # subfolder of each clip folder; only clips in it can be deleted
 
 
 def cache_dir(kind: str) -> Path:
@@ -804,6 +811,17 @@ class ClipServer:
 # Plugin
 # --------------------------------------------------------------------------- #
 
+def track_names(tracks: list[str]) -> list[str]:
+    """ffmpeg options naming each audio track (Game audio, Microphone); the first is the default."""
+    titles = {"game": "Game audio", "mic": "Microphone"}
+    args = []
+    for i, t in enumerate(tracks):
+        args += [f"-metadata:s:a:{i}", f"title={titles[t]}",
+                 f"-metadata:s:a:{i}", f"handler_name={titles[t]}",
+                 f"-disposition:a:{i}", "default" if i == 0 else "0"]
+    return args
+
+
 def cut_args(files: list[Path], lead: float, length: float, tracks: list[str], codec: str | None,
              out: Path, start: tuple[float, list[float]] | None = None) -> list[str]:
     """ffmpeg command that cuts the buffer files (oldest first) into the clip out."""
@@ -850,11 +868,7 @@ def cut_args(files: list[Path], lead: float, length: float, tracks: list[str], c
     else:
         args += ["-map", "1:a?" if lead else "0:a?"]
     args += ["-c", "copy"]
-    titles = {"game": "Game audio", "mic": "Microphone"}
-    for i, t in enumerate(tracks):
-        args += [f"-metadata:s:a:{i}", f"title={titles[t]}",
-                 f"-metadata:s:a:{i}", f"handler_name={titles[t]}",
-                 f"-disposition:a:{i}", "default" if i == 0 else "0"]
+    args += track_names(tracks)
     if codec == "aac":
         args += ["-bsf:a", "aac_adtstoasc"]
     if lead:
@@ -915,6 +929,7 @@ class Plugin:
     error: str = ""
     started_at: float = 0.0
     capture_lock: asyncio.Lock | None = None  # one start / stop at a time
+    sleep_mark: float | None = None  # last (sleep-counting clock - monotonic clock)
     strays_stopped: int = 0  # leftover captures stopped since the plugin started
     buffer_dir: Path | None = None
     saving: bool = False
@@ -1125,7 +1140,7 @@ class Plugin:
             logger.warning(f"Stopped {len(groups)} leftover capture(s): {sorted(groups)}")
         return len(groups)
 
-    async def _start_now(self):
+    async def _start_now(self, keep_parts: bool = False):
         if Plugin.proc and Plugin.proc.returncode is None:
             return
         if not Plugin.settings.get("enabled", True):
@@ -1148,11 +1163,14 @@ class Plugin:
         engine, enc = variants[Plugin.variant_index]
 
         bdir = self._choose_buffer_dir()
-        # Clear any old buffer (ours only).
+        # Clear any old buffer (ours only). After a sleep, what was recorded before it stays
+        # (moved into PARTS_DIR by _after_sleep).
         for old in (Path("/dev/shm") / PLUGIN_SLUG, Path(deck_home()) / ".cache" / PLUGIN_SLUG / "buffer"):
             try:
                 for f in old.glob("seg_*.ts"):
                     f.unlink()
+                if not keep_parts and (old / PARTS_DIR).is_dir():
+                    shutil.rmtree(old / PARTS_DIR, ignore_errors=True)
             except Exception:
                 pass
         bdir.mkdir(parents=True, exist_ok=True)
@@ -1355,8 +1373,20 @@ class Plugin:
                 await self._start_now()
 
     async def _watchdog(self):
+        self._slept()  # start counting from now
         while True:
             await asyncio.sleep(3)
+            slept = self._slept()
+            if slept > SLEEP_GAP:
+                try:
+                    await self._after_sleep(slept)
+                except Exception:
+                    logger.exception("after sleep")
+                continue
+            try:
+                self._prune_parts()
+            except Exception:
+                logger.exception("prune parts")
             try:
                 if Plugin.reader and not Plugin.reader.active:
                     Plugin.reader.scan()  # controller reappears after sleep/resume
@@ -1436,6 +1466,137 @@ class Plugin:
             prev = end
         return out
 
+    # ---- Sleep: keep what was recorded before it ---- #
+    #
+    # When the Deck wakes, the clock jumps by the time it slept and PulseAudio's audio
+    # timestamps go wrong for a while (they even run backwards), so the sound after a wake
+    # was lost from clips. On waking, the capture is restarted with fresh timestamps, and
+    # the files recorded before the sleep are kept as an earlier "part". Saving joins the
+    # parts on one line of recorded time (sleeps left out); the length limit counts them all.
+
+    @staticmethod
+    def _sleep_clock() -> float | None:
+        boot = getattr(time, "CLOCK_BOOTTIME", None)  # Linux: keeps counting during sleep
+        if boot is None:
+            return None
+        try:
+            return time.clock_gettime(boot) - time.monotonic()  # grows by each sleep
+        except OSError:
+            return None
+
+    def _slept(self) -> float:
+        """Seconds the Deck slept since the last call (0: it didn't, or can't tell)."""
+        mark = self._sleep_clock()
+        if mark is None:
+            return 0.0
+        prev, Plugin.sleep_mark = Plugin.sleep_mark, mark
+        return 0.0 if prev is None else max(0.0, mark - prev)
+
+    async def _after_sleep(self, slept: float):
+        """Restart the capture after a sleep, keeping what was recorded before it."""
+        async with self._lock():
+            if Plugin.status != "running" or not Plugin.buffer_dir:
+                return
+            asleep_at = time.time() - slept  # the sleep began no later than this
+            logger.info(f"Woke after {slept:.0f}s asleep: restarting the capture, keeping the buffer")
+            await self._stop_now()
+            bdir = Plugin.buffer_dir
+            keep = []
+            # Files finished before the sleep are kept. The one being written when the Deck
+            # slept, and anything after the wake, have broken timestamps: dropped.
+            for f in bdir.glob("seg_*.ts"):
+                try:
+                    st = f.stat()
+                except FileNotFoundError:
+                    continue
+                if st.st_size > 0 and Plugin.started_at - 2 <= st.st_mtime < asleep_at:
+                    keep.append(f)
+                else:
+                    f.unlink()
+            if keep:
+                pdir = bdir / PARTS_DIR
+                pdir.mkdir(parents=True, exist_ok=True)
+                n = 1 + max([int(x.name) for x in pdir.iterdir() if x.is_dir() and x.name.isdigit()] or [0])
+                (pdir / str(n)).mkdir()
+                for f in keep:
+                    os.rename(f, pdir / str(n) / f.name)  # same folder tree: keeps the file's time
+            Plugin.failures = 0
+            await self._start_now(keep_parts=True)
+
+    def _old_parts(self) -> list[list[Path]]:
+        """Buffer kept from before each sleep, oldest part first, each part's files in order."""
+        d = Plugin.buffer_dir / PARTS_DIR if Plugin.buffer_dir else None
+        parts = []
+        if not d or not d.is_dir():
+            return parts
+        for pd in sorted((x for x in d.iterdir() if x.is_dir() and x.name.isdigit()), key=lambda x: int(x.name)):
+            files = []
+            for f in pd.glob("seg_*.ts"):
+                try:
+                    st = f.stat()
+                except FileNotFoundError:
+                    continue
+                if st.st_size > 0:
+                    files.append((st.st_mtime, f))
+            files.sort()
+            if files:
+                parts.append([f for _, f in files])
+        return parts
+
+    def _prune_parts(self):
+        """Keep the whole buffer, sleep parts included, within the length limit: the
+        oldest files go first."""
+        parts = self._old_parts()
+        if not parts:
+            return
+        minutes = int(Plugin.settings.get("buffer_minutes", 10))
+        extra = sum(len(p) for p in parts) + len(self._segments()) - (math.ceil(minutes * 60 / SEGMENT_SECONDS) + 3)
+        for files in parts:
+            for f in files:
+                if extra <= 0:
+                    break
+                try:
+                    f.unlink()
+                except FileNotFoundError:
+                    pass
+                extra -= 1
+        for pd in (Plugin.buffer_dir / PARTS_DIR).iterdir():
+            try:
+                pd.rmdir()  # only if empty
+            except OSError:
+                pass
+
+    def _all_timed(self) -> list[tuple[float, float, Path, int]]:
+        """Every buffer file as (start, end, path, part) on one line of recorded time: the
+        current part on the clock, each earlier part moved up to end where the next begins
+        (sleeps left out). An earlier part ends `lead` s before its last file does: the
+        sound for those last moments was still on its way when the Deck slept."""
+        lead = Plugin.audio_lead if Plugin.audio_codec else 0.0
+        parts = []
+        for files in self._old_parts():
+            timed, prev = [], None
+            for f in files:
+                try:
+                    end = f.stat().st_mtime
+                except FileNotFoundError:
+                    continue
+                start = prev if prev is not None and end - prev < SEGMENT_SECONDS * 3 else end - SEGMENT_SECONDS
+                timed.append((start, end, f))
+                prev = end
+            if timed:
+                parts.append(timed)
+        parts.append(self._timed_segments())
+        out = []
+        next_start = None if parts[-1] else Plugin.started_at
+        for i in range(len(parts) - 1, -1, -1):
+            p = parts[i]
+            if not p:
+                continue
+            shift = 0.0 if next_start is None else next_start - (p[-1][1] - lead)
+            out = [(a + shift, b + shift, f, i) for a, b, f in p] + out
+            next_start = p[0][0] + shift
+        return out
+
     def _resolve_save_dir(self) -> tuple[Path, str]:
         """Returns (folder, note). Falls back to internal storage if the SD card is gone."""
         chosen = (Plugin.settings.get("save_dir") or "").strip()
@@ -1453,10 +1614,24 @@ class Plugin:
             return Path(default_save_dir()), "Save folder not writable, saved to internal storage"
         return Path(default_save_dir()), ""
 
+    async def _track_lengths(self, clip: Path) -> list[float]:
+        """Each track's length in seconds (empty if unreadable)."""
+        rc, out = await run_cmd(["ffprobe", "-v", "quiet", "-show_entries", "stream=duration",
+                                 "-of", "csv=p=0", str(clip)], clean_env(), timeout=30)
+        lens = []
+        for line in out.split():
+            try:
+                lens.append(float(line.strip(",")))
+            except ValueError:
+                pass
+        return lens if rc == 0 else []
+
     async def _start_points(self, first: Path, lead: float) -> tuple[float, list[float]] | None:
-        """Where the first buffer file's first frame is, and per audio track the packet to
-        start that track with (see cut_args; stamps are `lead` late), in seconds from the start
-        of the file as ffmpeg counts when reading it. None if it can't be read."""
+        """(0, per audio track the packet to start that track with), see cut_args. Each input
+        of the cut uses one stream, and ffmpeg counts an input's time from the first packet
+        of the stream it uses: the picture from its first frame, each audio track from its
+        own first packet (in a capture's first file that is ~0.5 s after the first frame,
+        the audio being stamped `lead` late). None if the file can't be read."""
         rc, out = await run_cmd(["ffprobe", "-v", "quiet", "-probesize", "50M", "-analyzeduration", "30M",
                                  "-show_entries", "format=start_time:stream=index,codec_type",
                                  "-show_entries", "packet=stream_index,pts_time",
@@ -1464,16 +1639,21 @@ class Plugin:
                                 clean_env(), timeout=30)
         try:
             j = json.loads(out)
-            base = float(j["format"]["start_time"])
             kinds = {st["index"]: st["codec_type"] for st in j["streams"]}
             audio = sorted(i for i, k in kinds.items() if k == "audio")
-            pk = [(p["stream_index"], float(p["pts_time"]) - base) for p in j["packets"] if "pts_time" in p]
+            pk = [(p["stream_index"], float(p["pts_time"])) for p in j["packets"] if "pts_time" in p]
             frame = min(t for i, t in pk if kinds.get(i) == "video")
             want = frame + lead - 1024 / 48000  # one AAC packet before the frame
-            packets = [min((t for i, t in pk if i == a), key=lambda t: abs(t - want)) for a in audio]
-            if len(packets) != len(audio) or not 0 <= frame < 2 or any(abs(t - want) > 0.05 for t in packets):
+            packets = []
+            for a in audio:
+                times = [t for i, t in pk if i == a]
+                at = min(times, key=lambda t: abs(t - want))
+                if abs(at - want) > 0.05:
+                    return None
+                packets.append(at - min(times))  # from this track's own first packet
+            if len(packets) != len(audio):
                 return None
-            return frame, packets
+            return 0.0, packets
         except Exception:
             return None
 
@@ -1499,17 +1679,27 @@ class Plugin:
                 # The last moments' audio is written into the buffer `lead` seconds late
                 # (with the video it's interleaved with): wait for it before cutting.
                 await asyncio.sleep(max(0.0, end_t + lead + 1.0 - time.time()))
-            timed = [t for t in self._timed_segments() if t[1] > start_t and t[0] < end_t + lead]
+            # On one line of recorded time: a clip that reaches back past a sleep carries on
+            # from before it.
+            timed = [t for t in self._all_timed() if t[1] > start_t and t[0] < end_t + lead]
             if not timed:
                 return {"ok": False, "error": "Replay buffer is empty, try again in a few seconds"}
-            chosen = [p for _, _, p in timed]
             # The clip starts where its first buffer file starts: always a keyframe, so the
             # picture and the sound start together. (Cutting mid-file made the video begin at
             # the next keyframe, up to 2 s after the sound, and Steam's player then showed
             # picture and sound out of step after every seek.) Up to 2 s longer than asked.
-            clip_start = timed[0][0]
-            length = max(1.0, end_t - clip_start)       # cut the tail at the press
             short = timed[0][0] > start_t + 1.5         # buffer didn't reach back far enough
+            # One piece per part (normally just one), each cut on its own timestamps.
+            pieces = []
+            last_part = max(t[3] for t in self._all_timed())
+            for part in sorted({t[3] for t in timed}):
+                group = [t for t in timed if t[3] == part]
+                end = end_t if part == last_part else min(end_t, group[-1][1] - lead)
+                if end - group[0][0] >= 0.3:
+                    pieces.append(([f for _, _, f, _ in group], end - group[0][0]))
+            if not pieces:
+                return {"ok": False, "error": "Replay buffer is empty, try again in a few seconds"}
+            length = max(1.0, sum(n for _, n in pieces))
 
             out_dir, note = self._resolve_save_dir()
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -1517,11 +1707,49 @@ class Plugin:
             label = fmt_duration(length).replace(":", "m") + "s"
             out = out_dir / f"{safe_filename(app_name)} {stamp} ({label}).mp4"
 
-            start = await self._start_points(chosen[0], lead) if lead else None
-            if lead and start is None:
-                logger.warning(f"Couldn't read where {chosen[0].name} starts; the sound may be up to 21 ms early")
-            args = cut_args(chosen, lead, length, Plugin.audio_tracks, Plugin.audio_codec, out, start)
-            rc, log = await run_cmd(args, clean_env(), timeout=300)
+            token = secrets.token_hex(4)
+            made = []  # hidden piece files, removed at the end
+            try:
+                for i, (files, n) in enumerate(pieces):
+                    dest = out if len(pieces) == 1 else out_dir / f".{out.stem}.piece{i}-{token}.mp4"
+                    start = await self._start_points(files[0], lead) if lead else None
+                    if lead and start is None:
+                        logger.warning(f"Couldn't read where {files[0].name} starts; the sound may be up to 21 ms early")
+                    if dest != out:
+                        made.append(dest)
+                    rc, log = await run_cmd(cut_args(files, lead, max(0.3, n), Plugin.audio_tracks,
+                                                     Plugin.audio_codec, dest, start), clean_env(), timeout=300)
+                    if rc != 0 or not dest.exists() or dest.stat().st_size == 0:
+                        break
+                    if i < len(pieces) - 1:
+                        # A piece that another follows must end where its shortest track ends:
+                        # without edit lists the next piece's sound plays right after this
+                        # piece's sound, so a picture longer than its sound (the sound for the
+                        # last moments before a sleep never arrived) would put the rest early.
+                        lens = await self._track_lengths(dest)
+                        if lens and max(lens) - min(lens) > 0.03:
+                            rc, log = await run_cmd(cut_args(files, lead, min(lens), Plugin.audio_tracks,
+                                                             Plugin.audio_codec, dest, start), clean_env(), timeout=300)
+                            if rc != 0 or not dest.exists() or dest.stat().st_size == 0:
+                                break
+                else:
+                    if len(pieces) > 1:
+                        # Join the pieces (all MP4s made the same way) one after another.
+                        lst = out_dir / f".{out.stem}.pieces-{token}.txt"
+                        made.append(lst)
+                        lst.write_text("".join("file '" + str(m).replace("'", "'" + chr(92) + "''") + "'" + chr(10)
+                                               for m in made if m.suffix == ".mp4"), encoding="utf-8")
+                        rc, log = await run_cmd(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                                                 "-f", "concat", "-safe", "0", "-i", str(lst), "-map", "0", "-c", "copy"]
+                                                + track_names(Plugin.audio_tracks)
+                                                + ["-use_editlist", "0", "-movflags", "+faststart", str(out)],
+                                                clean_env(), timeout=300)
+            finally:
+                for m in made:
+                    try:
+                        m.unlink()
+                    except FileNotFoundError:
+                        pass
             if rc != 0 or not out.exists() or out.stat().st_size == 0:
                 try:
                     out.unlink()
@@ -1529,6 +1757,8 @@ class Plugin:
                     pass
                 logger.error(f"ffmpeg failed ({rc}): {log}")
                 return {"ok": False, "error": f"ffmpeg failed: {log.strip()[-200:]}"}
+            if len(pieces) > 1:
+                logger.info(f"Clip joined from {len(pieces)} parts (the Deck slept in between)")
 
             duration = length
             rc, probe = await run_cmd(["ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -1551,8 +1781,8 @@ class Plugin:
     # ----------------------------- frontend API ------------------------- #
 
     async def get_state(self):
-        timed = self._timed_segments() if Plugin.status == "running" else []
-        buffered = (timed[-1][1] - timed[0][0]) if timed else 0
+        timed = self._all_timed() if Plugin.status == "running" else []
+        buffered = (timed[-1][1] - timed[0][0]) if timed else 0  # recorded time, sleeps left out
         locations = [{"label": "Internal storage", "path": ""}]
         for m in removable_mounts():
             locations.append({"label": m["label"], "path": str(Path(m["mount"]) / "Better Instant Replay")})
@@ -1721,8 +1951,8 @@ class Plugin:
                 continue
             mount = next((m for m in mounts if str(root).startswith(m["mount"])), None)
             where = mount["label"] if mount else "Internal storage"
-            # Clips in the root folder, and favorites in its "Favorites" subfolder.
-            for fav, folder in ((False, root), (True, root / FAVORITES)):
+            # Clips in the root folder, favorites in "Favorites", recycled ones in "Recycle Bin".
+            for kind, folder in (("clip", root), ("fav", root / FAVORITES), ("bin", root / RECYCLE)):
                 if not folder.is_dir():
                     continue
                 for f in folder.glob("*.mp4"):
@@ -1735,8 +1965,8 @@ class Plugin:
                     if st.st_size == 0 or any(c["path"] == str(f) for c in clips):
                         continue
                     clips.append({"path": str(f), "name": f.stem, "mtime": st.st_mtime,
-                                  "size": st.st_size, "location": where, "favorite": fav,
-                                  "thumb": self._thumb_time(f)})
+                                  "size": st.st_size, "location": where, "favorite": kind == "fav",
+                                  "recycled": kind == "bin", "thumb": self._thumb_time(f)})
         clips.sort(key=lambda c: c["mtime"], reverse=True)
         sem = asyncio.Semaphore(4)
 
@@ -1773,6 +2003,12 @@ class Plugin:
 
     async def delete_clip(self, path: str):
         return await self._locked(path, lambda: self._delete_clip(path))
+
+    async def recycle_clip(self, path: str):
+        return await self._locked(path, lambda: self._recycle_clip(path))
+
+    async def restore_clip(self, path: str):
+        return await self._locked(path, lambda: self._restore_clip(path))
 
     async def _favorite_clip(self, path: str, favorite: bool = True):
         """Favorite: move the clip into its folder's "Favorites" subfolder. Unfavorite: move it back."""
@@ -1882,12 +2118,15 @@ class Plugin:
         info = await self._probe_clip(clip)
         return {"ok": True, "keyframes": keys or [0.0], "b_frames": bframes, "duration": info["duration"]}
 
-    async def _trim_clip(self, path: str, start: float, end: float, discard_original: bool = False):
+    async def _trim_clip(self, path: str, start: float, end: float, discard_original=False):
         """Save [start, end] of a clip as a stream copy. The start snaps back to a keyframe.
 
-        Keeps the original unless discard_original, in which case the trimmed clip
-        replaces it under the same name (only after the trim has been written).
+        discard_original: False keeps the original; "recycle" moves it to the Recycle Bin and
+        "delete" (or True) deletes it. Either way the trimmed clip then takes its name and
+        place (only after the trim has been written and checked).
         """
+        recycle = discard_original == "recycle"
+        discard_original = bool(discard_original)
         server = Plugin.clip_server
         clip = server.resolve(path) if server else None
         if not clip:
@@ -1928,12 +2167,20 @@ class Plugin:
                 return {"ok": False, "error": "The trimmed clip didn't come out right, so nothing was changed"}
             # The trimmed clip keeps the original's date, so it sorts next to it.
             os.utime(tmp, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+            thumb = self._thumbs().get(str(clip))
+            recycled = None
+            if recycle:
+                recycled = self._move_to_bin(clip)  # its thumbnail goes with it
             if discard_original:
                 drop_cached(clip)
                 Plugin.probe_cache.pop(str(clip), None)
             os.replace(tmp, final)
             tmp = None
-            if discard_original:  # the chosen frame moves with the cut, if it's still in it
+            if recycled:  # the trimmed clip gets the chosen frame too, if it's in the cut
+                if thumb is not None and key <= thumb < end:
+                    self._thumbs()[str(final)] = round(thumb - key, 3)
+                    self._save_thumbs()
+            elif discard_original:  # the chosen frame moves with the cut, if it's still in it
                 self._move_thumb(clip, final, shift=key, length=end - key)
             logger.info(f"Trimmed {clip} [{key:.3f}-{end:.3f}] -> {final}"
                         f"{' (original replaced)' if discard_original else ''}")
@@ -1941,7 +2188,8 @@ class Plugin:
             out = {"path": str(final), "name": final.stem, "mtime": st.st_mtime, "size": st.st_size,
                    "favorite": final.parent.name == FAVORITES}
             out.update(await self._probe_clip(final))
-            return {"ok": True, "clip": out, "start": key, "end": end, "replaced": bool(discard_original)}
+            return {"ok": True, "clip": out, "start": key, "end": end, "replaced": bool(discard_original),
+                    "recycled": bool(recycled)}
         except Exception as e:
             logger.exception("trim_clip")
             return {"ok": False, "error": str(e)}
@@ -1953,20 +2201,166 @@ class Plugin:
                     pass
 
     async def _delete_clip(self, path: str):
-        """Delete one clip (the Clips page asks for confirmation first)."""
+        """Delete one clip for good. Only clips in a Recycle Bin (the Clips page asks first)."""
         server = Plugin.clip_server
         clip = server.resolve(path) if server else None
         if not clip:
             return {"ok": False, "error": "Clip not found"}
+        if not self._in_bin(clip):
+            return {"ok": False, "error": "Only clips in the Recycle Bin can be deleted"}
         try:
             clip.unlink()
         except Exception as e:
             return {"ok": False, "error": str(e)}
+        self._forget(clip)
+        logger.info(f"Deleted clip {clip}")
+        return {"ok": True}
+
+    # ----------------------------- Recycle Bin -------------------------- #
+    #
+    # Recycling moves a clip into the "Recycle Bin" folder of its own clip folder (same
+    # drive: an instant rename). Where it came from (the main folder or Favorites) is noted
+    # in recycle.json, so Restore puts it back; without a note it goes to the main folder.
+    # The plugin never empties the bin by itself.
+
+    def _bin_record_file(self) -> Path:
+        return Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "recycle.json"
+
+    def _bin_record(self) -> dict:
+        try:
+            data = json.loads(self._bin_record_file().read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_bin_record(self, data: dict):
+        try:
+            f = self._bin_record_file()
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        except Exception:
+            logger.exception("recycle.json")
+
+    def _root_of(self, clip: Path) -> Path | None:
+        """The clip folder a clip belongs to (it sits in it, or in its Favorites / Recycle Bin)."""
+        for r in self._clip_roots():
+            rr = os.path.realpath(str(r))
+            if os.path.realpath(str(clip.parent)) == rr:
+                return r
+            if clip.parent.name in (FAVORITES, RECYCLE) and os.path.realpath(str(clip.parent.parent)) == rr:
+                return r
+        return None
+
+    def _in_bin(self, clip: Path) -> bool:
+        return clip.parent.name == RECYCLE and self._root_of(clip) is not None
+
+    def _forget(self, clip: Path):
+        """A clip is gone for good: drop its cached thumbnail / audio, chosen frame and bin note."""
         drop_cached(clip)
         Plugin.probe_cache.pop(str(clip), None)
         self._move_thumb(clip, None)
-        logger.info(f"Deleted clip {clip}")
-        return {"ok": True}
+        rec = self._bin_record()
+        if rec.pop(str(clip), None) is not None:
+            self._save_bin_record(rec)
+
+    @staticmethod
+    def _free_name(folder: Path, name: str) -> Path:
+        dest = folder / name
+        stem, suffix = Path(name).stem, Path(name).suffix
+        n = 2
+        while dest.exists():  # never overwrite a clip with the same name
+            dest = folder / f"{stem} ({n}){suffix}"
+            n += 1
+        return dest
+
+    def _move_to_bin(self, clip: Path) -> Path:
+        """Move a clip into its folder's Recycle Bin, noting where it came from."""
+        root = self._root_of(clip)
+        if root is None:
+            raise RuntimeError("The clip isn't in a clip folder")
+        bin_dir = root / RECYCLE
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        dest = self._free_name(bin_dir, clip.name)
+        os.rename(clip, dest)
+        self._move_thumb(clip, dest)
+        drop_cached(clip)
+        Plugin.probe_cache.pop(str(clip), None)
+        rec = self._bin_record()
+        rec[str(dest)] = str(clip)
+        self._save_bin_record(rec)
+        logger.info(f"Recycled {clip} -> {dest}")
+        return dest
+
+    async def _recycle_clip(self, path: str):
+        server = Plugin.clip_server
+        clip = server.resolve(path) if server else None
+        if not clip:
+            return {"ok": False, "error": "Clip not found (moved or deleted?)"}
+        if self._in_bin(clip):
+            return {"ok": True, "path": str(clip)}
+        try:
+            dest = self._move_to_bin(clip)
+        except Exception as e:
+            logger.exception("recycle_clip")
+            return {"ok": False, "error": str(e)}
+        return {"ok": True, "path": str(dest), "name": dest.stem}
+
+    async def _restore_clip(self, path: str):
+        """Put a recycled clip back where it came from (Favorites stays Favorites)."""
+        server = Plugin.clip_server
+        clip = server.resolve(path) if server else None
+        if not clip:
+            return {"ok": False, "error": "Clip not found (moved or deleted?)"}
+        if not self._in_bin(clip):
+            return {"ok": True, "path": str(clip)}
+        root = self._root_of(clip)
+        rec = self._bin_record()
+        origin = rec.get(str(clip))
+        dest_dir = root
+        name = clip.name
+        if origin:
+            o = Path(origin)
+            # Back to the main folder or its Favorites, never anywhere else.
+            if self._root_of(o) is not None and o.parent.name != RECYCLE:
+                dest_dir = o.parent
+            name = o.name
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = self._free_name(dest_dir, name)
+            os.rename(clip, dest)
+            self._move_thumb(clip, dest)
+        except Exception as e:
+            logger.exception("restore_clip")
+            return {"ok": False, "error": str(e)}
+        drop_cached(clip)
+        Plugin.probe_cache.pop(str(clip), None)
+        rec.pop(str(clip), None)
+        self._save_bin_record(rec)
+        logger.info(f"Restored {clip} -> {dest}")
+        return {"ok": True, "path": str(dest), "name": dest.stem, "favorite": dest.parent.name == FAVORITES}
+
+    async def empty_recycle_bin(self):
+        """Delete every clip in every Recycle Bin for good (the Clips page asks first)."""
+        count, size, failed = 0, 0, 0
+        for root in self._clip_roots():
+            for f in sorted((root / RECYCLE).glob("*.mp4")) if (root / RECYCLE).is_dir() else []:
+                key = os.path.realpath(str(f))
+                if key in Plugin.busy_clips:
+                    failed += 1
+                    continue
+                try:
+                    n = f.stat().st_size
+                    f.unlink()
+                except FileNotFoundError:
+                    continue
+                except Exception:
+                    failed += 1
+                    continue
+                self._forget(f)
+                count += 1
+                size += n
+        logger.info(f"Emptied the Recycle Bin: {count} clip(s), {size // (1024 * 1024)} MB")
+        return {"ok": True, "count": count, "size": size, "failed": failed}
 
     async def list_mics(self):
         """Microphones for the picker: [{"name", "label"}], plus the default's name."""
@@ -2101,6 +2495,9 @@ class Plugin:
         rec.append(f"Captures running: {len(groups)} (should be {want})"
                    + ("  ← extra ones are stopped when the buffer restarts" if len(groups) > want else ""))
         rec.append(f"Leftover captures stopped since the plugin started: {Plugin.strays_stopped}")
+        parts = self._old_parts()
+        if parts:
+            rec.append(f"Kept from before sleep: {len(parts)} part(s), {sum(len(x) for x in parts) * SEGMENT_SECONDS} s")
         sections.append(("Recording", rec))
 
         check = list(Plugin.probe_report)
@@ -2113,7 +2510,7 @@ class Plugin:
         sections.append(("Capture check", check))
 
         try:
-            newest = (await self.list_clips())["clips"]
+            newest = [c for c in (await self.list_clips())["clips"] if not c.get("recycled")]
             if newest:
                 clip = [l.strip() for l in await self._analyze_clip(Path(newest[0]["path"]))]
                 clip = [l.replace("Newest clip: ", "File: ", 1) for l in clip]
