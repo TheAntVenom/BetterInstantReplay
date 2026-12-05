@@ -62,6 +62,7 @@ DEFAULTS = {
     "enabled": True,
     "combo": "steam_r2",  # Steam + R1 is also Steam's screenshot chord
     "seconds_per_tick": 60,
+    "tick_ms": 1000,  # how long each tick of the hold takes
     "buffer_minutes": 10,
     "save_dir": "",  # "" = internal default folder
     "tick_sound": True,
