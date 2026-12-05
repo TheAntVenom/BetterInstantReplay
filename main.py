@@ -52,7 +52,7 @@ MAX_START_FAILURES = 6
 
 DEFAULTS = {
     "enabled": True,
-    "combo": "steam_r1",
+    "combo": "steam_r2",  # Steam + R1 is also Steam's screenshot chord
     "seconds_per_tick": 60,
     "buffer_minutes": 10,
     "save_dir": "",  # "" = internal default folder
@@ -504,6 +504,7 @@ DECK_VENDOR = 0x28DE
 DECK_PRODUCTS = {0x1205}  # Steam Deck (LCD and OLED) built-in controller
 
 COMBOS = {
+    "steam_r2": (13, 0),
     "steam_r1": (13, 2),
     "steam_l1": (13, 3),
     "steam_start": (13, 14),
@@ -1421,7 +1422,7 @@ class Plugin:
                 logger.exception("watchdog")
 
     def _on_buttons(self, buttons: int):
-        bits = COMBOS.get(Plugin.settings.get("combo", "steam_r1"), COMBOS["steam_r1"])
+        bits = COMBOS.get(Plugin.settings.get("combo", "steam_r2"), COMBOS["steam_r2"])
         down = all((buttons >> b) & 1 for b in bits)
         if down != Plugin.combo_down:
             Plugin.combo_down = down

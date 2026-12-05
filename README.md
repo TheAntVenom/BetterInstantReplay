@@ -12,7 +12,7 @@
 
 Better Instant Replay quietly records your game in the background, keeping only
 the most recent stretch. When something worth keeping happens, hold
-**Steam + R1**. Each second you hold reaches one more minute back. Let go, and
+**Steam + R2**. Each second you hold reaches one more minute back. Let go, and
 the clip is saved.
 
 No recording to start beforehand, no editing afterwards, and nothing to stop
@@ -23,7 +23,7 @@ when you're done.
 | | |
 |---|---|
 | **1. Play** | Recording runs in the background from the moment the Deck is in Gaming Mode. Only the last 10 minutes are kept, in memory, so nothing fills up your storage. |
-| **2. Hold** | Hold **Steam + R1**. A tick plays every second you hold, and each tick adds another minute to the clip. |
+| **2. Hold** | Hold **Steam + R2**. A tick plays every second you hold, and each tick adds another minute to the clip. |
 | **3. Release** | Let go, and a notification confirms the clip and its length. It ends the moment you *started* holding, so the button press isn't in it. |
 
 > **Example:** hold for 3 ticks and you get the last 3 minutes before you
@@ -84,7 +84,7 @@ thumbnail) the clip.
 
 | Setting | Options | Default |
 |---|---|---|
-| Button combo | Steam + R1, Steam + L1, Steam + Start, L4 + R4, L5 + R5 | Steam + R1 |
+| Button combo | Steam + R2, Steam + R1, Steam + L1, Steam + Start, L4 + R4, L5 + R5 | Steam + R2 |
 | 1 second held = | 10 s, 15 s, 30 s, 1 min, 1.5 min, 2 min of replay | 1 min |
 | Longest replay | 5, 10, 15, 20 or 30 minutes | 10 min |
 | Video quality | 4 to 16 Mbps | 8 Mbps |

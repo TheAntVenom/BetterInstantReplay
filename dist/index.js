@@ -24,7 +24,8 @@ const call = (method, ...args) => api.call(method, ...args);
 // ------------------------------------------------------------------------- //
 
 const COMBOS = {
-  steam_r1: { label: "Steam + R1", bits: [13, 2] },
+  steam_r2: { label: "Steam + R2", bits: [13, 0] },
+  steam_r1: { label: "Steam + R1 (also takes a screenshot)", bits: [13, 2] },
   steam_l1: { label: "Steam + L1", bits: [13, 3] },
   steam_start: { label: "Steam + Start (☰)", bits: [13, 14] },
   l5_r5: { label: "L5 + R5 (lower back)", bits: [15, 16] },
@@ -222,7 +223,7 @@ async function onComboUp() {
 
 function onControllerState(states) {
   if (!states) return;
-  const combo = COMBOS[S("combo", "steam_r1")] || COMBOS.steam_r1;
+  const combo = COMBOS[S("combo", "steam_r2")] || COMBOS.steam_r2;
   for (const st of states) {
     const buttons = st.ulButtons;
     const ctrl = st.unControllerIndex !== undefined ? st.unControllerIndex : 0;
@@ -381,7 +382,7 @@ function Content() {
   }
 
   const st = s.settings;
-  const combo = COMBOS[st.combo] || COMBOS.steam_r1;
+  const combo = COMBOS[st.combo] || COMBOS.steam_r2;
   let statusText;
   if (s.status === "running") statusText = `Recording · ${fmt(s.buffered_seconds)} buffered`;
   else if (s.status === "error") statusText = `Error: ${s.error}`;
