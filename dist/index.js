@@ -1491,7 +1491,9 @@ function ClipsPage() {
     !playing && h("div", { className: "bir-head" },
       h("div", { style: { fontSize: "24px", fontWeight: "bold" } }, "Clips"),
       data && data.clips && h("div", { style: { color: "#8b929a" } },
-        `${kept.length} saved · ${nFavs} ★ · ${binned.length} in Recycle Bin${binned.length ? ` (${sizeText(binSize)})` : ""}`),
+        view === "bin"
+          ? `${binned.length} in Recycle Bin${binned.length ? ` (${sizeText(binSize)})` : ""}`
+          : `${kept.length} saved · ${nFavs} ★`),
       h(Focusable, { style: { marginLeft: "auto", display: "flex", gap: "6px" }, "flow-children": "horizontal" },
         btn({ onClick: load }, "⟳ Refresh"),
         view === "bin" && btn({ onClick: emptyBin, disabled: !binned.length, style: { flex: "none" } }, "Delete all"),
