@@ -4,5 +4,5 @@
   "description": "Hold-to-save instant replay for the Steam Deck (Decky Loader plugin)",
   "type": "module",
   "license": "BSD-3-Clause",
-  "repository": { "type": "git", "url": "git+https://github.com/YOUR-USERNAME/ReplaySlice.git" }
+  "repository": { "type": "git", "url": "git+https://github.com/TheAntVenom/BetterInstantReplay.git" }
 }

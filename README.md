@@ -1,4 +1,4 @@
-# Better Instant Replay (ReplaySlice)
+# Better Instant Replay
 
 A Decky Loader plugin for the Steam Deck. It keeps a rolling replay buffer
 running in the background. When something good happens, **hold the shortcut
