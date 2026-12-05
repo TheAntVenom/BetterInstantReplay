@@ -851,6 +851,84 @@ function SvgIcon({ d }) {
 const ICON_FULL = "M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z";
 const ICON_UNFULL = "M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z";
 
+function ShareIcon() {
+  // Three dots joined by two lines.
+  return h("span", { style: { display: "flex", height: "22px", alignItems: "center", justifyContent: "center" } },
+    h("svg", { viewBox: "0 0 24 24", width: "20", height: "20", fill: "currentColor" },
+      h("line", { x1: "6", y1: "12", x2: "17", y2: "5.5", stroke: "currentColor", strokeWidth: "2" }),
+      h("line", { x1: "6", y1: "12", x2: "17", y2: "18.5", stroke: "currentColor", strokeWidth: "2" }),
+      h("circle", { cx: "6", cy: "12", r: "3" }),
+      h("circle", { cx: "17.5", cy: "5", r: "3" }),
+      h("circle", { cx: "17.5", cy: "19", r: "3" })));
+}
+
+// ---- Share: a QR code the phone scans to download the clip over WiFi ----
+
+function QrCode({ rows, size }) {
+  const n = rows.length + 8; // 4-module quiet zone on each side
+  let d = "";
+  rows.forEach((row, y) => {
+    for (let x = 0; x < row.length; x++) if (row[x] === "1") d += `M${x + 4} ${y + 4}h1v1h-1z`;
+  });
+  return h("svg", { viewBox: `0 0 ${n} ${n}`, width: size, height: size, shapeRendering: "crispEdges",
+    style: { display: "block", background: "#fff", borderRadius: "6px" } },
+    h("path", { d, fill: "#000" }));
+}
+
+function ShareBody({ info }) {
+  const [st, setSt] = useState({ state: "waiting", progress: 0 });
+  useEffect(() => {
+    let alive = true;
+    const poll = async () => {
+      try { const r = await call("share_status"); if (alive) setSt(r); } catch (e) { /* keep the last one */ }
+    };
+    const iv = setInterval(poll, 1000);
+    poll();
+    // However the pop-up goes away, the link goes with it.
+    return () => { alive = false; clearInterval(iv); call("stop_share").catch(() => {}); };
+  }, []);
+  const closed = st.state === "closed";
+  const line = {
+    waiting: "Scan with your phone's camera. Keep this open until the download finishes.",
+    opened: "Opened on your phone. Tap Download there.",
+    downloading: `Downloading… ${Math.round((st.progress || 0) * 100)}%`,
+    done: "Sent. You can close this.",
+    closed: `Sharing stopped${st.reason ? `: ${st.reason}` : ""}. Press Share again for a new code.`,
+  }[st.state] || "";
+  const small = { fontSize: "12px", lineHeight: "16px", color: "#8b929a" };
+  return h("div", { style: { display: "flex", gap: "20px", alignItems: "center" } },
+    h("div", { style: { flex: "none", opacity: closed ? 0.15 : 1 } }, h(QrCode, { rows: info.qr, size: 220 })),
+    h("div", { style: { display: "flex", flexDirection: "column", gap: "10px", minWidth: 0 } },
+      h("div", { style: { fontWeight: "bold", wordBreak: "break-word" } }, info.name),
+      h("div", { style: small }, sizeText(info.size)),
+      h("div", { style: { color: st.state === "done" ? "#59bf40" : "#dcdedf" } }, line),
+      h("div", { style: { ...small, wordBreak: "break-all" } }, info.url),
+      h("div", { style: small },
+        "Your phone needs to be on the same WiFi as your Deck. Some networks, like public, school or guest WiFi, don't let devices reach each other.")));
+}
+
+async function shareClip(clip) {
+  let r;
+  try {
+    r = await call("share_clip", clip.path);
+  } catch (e) {
+    r = { ok: false, error: String(e) };
+  }
+  if (!r || !r.ok) {
+    if (r && r.error === "no_network") toast("Can't share", "Connect your Deck to WiFi first.", 5000);
+    else toast("Can't share", (r && r.error) || "Unknown error", 5000);
+    return;
+  }
+  const stop = () => call("stop_share").catch(() => {});
+  showModal(h(ConfirmModal, {
+    strTitle: "Share to your phone",
+    bAlertDialog: true,
+    strOKButtonText: "Stop sharing",
+    onOK: stop,
+    onCancel: stop,
+  }, h(ShareBody, { info: r })));
+}
+
 function TrashIcon() {
   // Same height as a line of button text (22px), so the button matches its neighbours.
   return h("span", { style: { display: "flex", height: "22px", alignItems: "center", justifyContent: "center" } },
@@ -1366,8 +1444,14 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
       !trim && !editing && !full && !clip.recycled && pbtn({
         disabled: !!trimBusy,
         onClick: enterTrim,
-      }, trimBusy ? "Loading…" : "✂ Trim"),
-      !trim && !editing && !full && !clip.recycled && pbtn({ onClick: enterEdit }, "✎ Edit"),
+        style: { width: "44px", padding: "6px 0", fontSize: "18px" },
+      }, trimBusy ? "…" : "✂"),
+      !trim && !editing && !full && !clip.recycled && pbtn({
+        onClick: enterEdit, style: { width: "44px", padding: "6px 0", fontSize: "18px" },
+      }, "✎"),
+      !trim && !editing && !full && !clip.recycled && pbtn({
+        onClick: () => shareClip(clip), style: { width: "44px", padding: "6px 0" },
+      }, h(ShareIcon, null)),
       // Outside the bin: Recycle. In the bin: Restore, and Delete for good.
       !trim && !editing && !full && !clip.recycled && pbtn({
         onClick: () => recycleClip(clip, { before: unload, done: onDeleted }),
