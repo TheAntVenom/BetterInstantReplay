@@ -11,6 +11,7 @@ Based on decky-recorder by marissa999 / safijari (BSD-3-Clause).
 
 import asyncio
 import hashlib
+import html
 import http.server
 import json
 import math
@@ -19,6 +20,7 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import signal
 import subprocess
 import threading
@@ -41,6 +43,9 @@ SLEEP_GAP = 2.0
 # The panel suggests the Troubleshooting step once the buffer has stayed empty this long
 # while recording is switched on (Desktop Mode, where nothing is recorded, doesn't count).
 STALL_HINT_SECONDS = 15
+# The Share pop-up asks for the share's status every second. If it stops asking for this
+# long (Steam's UI went away without closing it), the link is closed anyway.
+SHARE_POPUP_GONE_SECONDS = 30
 # Engine 2 stamps its audio this much later than it really is, and saving shifts it back.
 # ffmpeg keeps its outputs in step: when the video is more than ~0.1 s ahead of an audio
 # track it stops reading the video, and the screen grab drops the frames that pile up. Game
@@ -771,7 +776,9 @@ class ClipServer:
         return self.ffmpeg(["-i", str(clip), "-map", f"0:a:{track}", "-c", "copy", "-vn", "-f", "mp4"], out, 120)
 
     @staticmethod
-    def send_file(req, path: Path, ctype: str):
+    def send_file(req, path: Path, ctype: str, headers: dict | None = None, on_chunk=None):
+        """Send a file, honouring Range. on_chunk(start, sent_so_far) runs after each chunk;
+        if it returns False the transfer stops (the share was closed)."""
         size = path.stat().st_size
         start, end = 0, size - 1
         rng = req.headers.get("Range", "")
@@ -797,6 +804,8 @@ class ClipServer:
         req.send_header("Cache-Control", "no-store")
         if partial:
             req.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        for k, val in (headers or {}).items():
+            req.send_header(k, val)
         req.end_headers()
         if req.command == "HEAD":
             return
@@ -809,6 +818,403 @@ class ClipServer:
                     break
                 req.wfile.write(chunk)
                 left -= len(chunk)
+                if on_chunk and on_chunk(start, length - left) is False:
+                    break
+
+
+# --------------------------------------------------------------------------- #
+# QR codes, for sharing a clip to a phone
+# --------------------------------------------------------------------------- #
+# A small QR encoder (ISO/IEC 18004): byte mode, error correction level M, versions 1-6,
+# so up to 106 bytes, plenty for a link like http://192.168.1.20:41234/<token>/.
+
+QR_M_BLOCKS = {  # version: (blocks, data codewords per block, error correction codewords per block)
+    1: (1, 16, 10), 2: (1, 28, 16), 3: (1, 44, 26), 4: (2, 32, 18), 5: (2, 43, 24), 6: (4, 27, 16),
+}
+QR_ALIGN = {1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34]}
+QR_MASKS = [
+    lambda x, y: (x + y) % 2 == 0,
+    lambda x, y: y % 2 == 0,
+    lambda x, y: x % 3 == 0,
+    lambda x, y: (x + y) % 3 == 0,
+    lambda x, y: (x // 3 + y // 2) % 2 == 0,
+    lambda x, y: x * y % 2 + x * y % 3 == 0,
+    lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0,
+    lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0,
+]
+
+_GF_EXP = [0] * 512
+_GF_LOG = [0] * 256
+_x = 1
+for _i in range(255):
+    _GF_EXP[_i], _GF_LOG[_x] = _x, _i
+    _x <<= 1
+    if _x & 0x100:
+        _x ^= 0x11D
+for _i in range(255, 512):
+    _GF_EXP[_i] = _GF_EXP[_i - 255]
+
+
+def _gf_mul(a: int, b: int) -> int:
+    return 0 if a == 0 or b == 0 else _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+
+def qr_rs_ecc(data: list[int], n: int) -> list[int]:
+    """Reed-Solomon error correction codewords for one block."""
+    gen = [1]  # highest power first
+    for i in range(n):
+        nxt = [0] * (len(gen) + 1)
+        for j, c in enumerate(gen):
+            nxt[j] ^= c
+            nxt[j + 1] ^= _gf_mul(c, _GF_EXP[i])
+        gen = nxt
+    rem = [0] * n
+    for d in data:
+        f = d ^ rem[0]
+        rem = rem[1:] + [0]
+        for j in range(n):
+            rem[j] ^= _gf_mul(gen[j + 1], f)
+    return rem
+
+
+def qr_format_bits(mask: int) -> int:
+    """The 15 format bits for level M (00) and this mask."""
+    data = mask  # level M is 00
+    rem = data
+    for _ in range(10):
+        rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+    return ((data << 10) | rem) ^ 0x5412
+
+
+def qr_codewords(data: bytes) -> tuple[int, list[int]]:
+    """(version, final interleaved codewords) for data in byte mode at level M."""
+    for ver, (nb, dc, ec) in QR_M_BLOCKS.items():
+        if len(data) <= nb * dc - 2:
+            break
+    else:
+        raise ValueError(f"too long for a QR code here ({len(data)} bytes)")
+    bits = [0, 1, 0, 0] + [(len(data) >> i) & 1 for i in range(7, -1, -1)]
+    for b in data:
+        bits += [(b >> i) & 1 for i in range(7, -1, -1)]
+    cap = nb * dc * 8
+    bits += [0] * min(4, cap - len(bits))  # terminator
+    bits += [0] * (-len(bits) % 8)
+    words = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    pad = 0xEC
+    while len(words) < nb * dc:
+        words.append(pad)
+        pad ^= 0xEC ^ 0x11
+    blocks = [words[i * dc:(i + 1) * dc] for i in range(nb)]
+    eccs = [qr_rs_ecc(b, ec) for b in blocks]
+    return ver, [b[i] for i in range(dc) for b in blocks] + [e[i] for i in range(ec) for e in eccs]
+
+
+def qr_function_map(ver: int) -> tuple[list[list[bool]], list[list[bool]]]:
+    """(modules, is_function) with finders, timing, alignment and the dark module drawn,
+    and the format areas reserved (drawn by qr_draw_format)."""
+    size = 17 + 4 * ver
+    m = [[False] * size for _ in range(size)]
+    fn = [[False] * size for _ in range(size)]
+
+    def put(x, y, dark):
+        m[y][x], fn[y][x] = dark, True
+
+    for i in range(size):
+        put(6, i, i % 2 == 0)
+        put(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                x, y = cx + dx, cy + dy
+                if 0 <= x < size and 0 <= y < size:
+                    put(x, y, max(abs(dx), abs(dy)) not in (2, 4))
+    al = QR_ALIGN[ver]
+    last = len(al) - 1
+    for i, ax in enumerate(al):
+        for j, ay in enumerate(al):
+            if (i, j) in ((0, 0), (0, last), (last, 0)):
+                continue  # these would sit on the finder patterns
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    put(ax + dx, ay + dy, max(abs(dx), abs(dy)) != 1)
+    qr_draw_format(m, fn, 0)
+    return m, fn
+
+
+def qr_draw_format(m, fn, mask: int):
+    size = len(m)
+    bits = qr_format_bits(mask)
+
+    def put(x, y, i):
+        m[y][x], fn[y][x] = (bits >> i) & 1 == 1, True
+
+    for i in range(6):
+        put(8, i, i)
+    put(8, 7, 6)
+    put(8, 8, 7)
+    put(7, 8, 8)
+    for i in range(9, 15):
+        put(14 - i, 8, i)
+    for i in range(8):
+        put(size - 1 - i, 8, i)
+    for i in range(8, 15):
+        put(8, size - 15 + i, i)
+    m[size - 8][8], fn[size - 8][8] = True, True  # the dark module
+
+
+def qr_zigzag(size: int, fn) -> list[tuple[int, int]]:
+    """Data module positions (x, y) in placement order."""
+    out = []
+    right = size - 1
+    while right >= 1:
+        if right == 6:
+            right = 5  # skip the vertical timing column
+        upward = ((right + 1) & 2) == 0
+        for vert in range(size):
+            y = size - 1 - vert if upward else vert
+            for j in range(2):
+                x = right - j
+                if not fn[y][x]:
+                    out.append((x, y))
+        right -= 2
+    return out
+
+
+def _qr_penalty(m) -> int:
+    size = len(m)
+    score = 0
+    lines = [row for row in m] + [[m[y][x] for y in range(size)] for x in range(size)]
+    finder = [True, False, True, True, True, False, True]
+    for line in lines:
+        run = 1
+        for i in range(1, size + 1):
+            if i < size and line[i] == line[i - 1]:
+                run += 1
+            else:
+                if run >= 5:
+                    score += 3 + run - 5
+                run = 1
+        for i in range(size - 6):
+            if line[i:i + 7] == finder:
+                before = line[max(0, i - 4):i]
+                after = line[i + 7:i + 11]
+                if (len(before) == 4 and not any(before)) or (len(after) == 4 and not any(after)) \
+                        or i < 4 or i + 11 > size:
+                    score += 40
+    for y in range(size - 1):
+        for x in range(size - 1):
+            if m[y][x] == m[y][x + 1] == m[y + 1][x] == m[y + 1][x + 1]:
+                score += 3
+    dark = sum(sum(row) for row in m)
+    score += 10 * (abs(dark * 100 // (size * size) - 50) // 5)
+    return score
+
+
+def qr_matrix(text: str) -> list[list[bool]]:
+    """The QR code for text, as rows of booleans (True = dark), without the quiet zone."""
+    ver, words = qr_codewords(text.encode("utf-8"))
+    best = None
+    for mask in range(8):
+        m, fn = qr_function_map(ver)
+        size = len(m)
+        cells = qr_zigzag(size, fn)
+        for i, (x, y) in enumerate(cells):
+            bit = (words[i >> 3] >> (7 - (i & 7))) & 1 == 1 if i < len(words) * 8 else False
+            m[y][x] = bit != QR_MASKS[mask](x, y)
+        qr_draw_format(m, fn, mask)
+        score = _qr_penalty(m)
+        if best is None or score < best[0]:
+            best = (score, m)
+    return best[1]
+
+
+# --------------------------------------------------------------------------- #
+# Sharing a clip to a phone on the same network
+# --------------------------------------------------------------------------- #
+
+def lan_address() -> str | None:
+    """The Deck's address on its network (the one its default route uses), or None when
+    it isn't connected. A UDP connect only looks up the route: nothing is sent."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("192.0.2.1", 9))  # TEST-NET-1: never reached, only routed
+        ip = s.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        s.close()
+    return None if not ip or ip.startswith("127.") or ip == "0.0.0.0" else ip
+
+
+SHARE_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{name}</title>
+<style>
+body {{ margin: 0; background: #0e141b; color: #dcdedf; font: 16px/1.4 system-ui, -apple-system, sans-serif; }}
+main {{ max-width: 720px; margin: 0 auto; padding: 20px; }}
+h1 {{ font-size: 18px; margin: 0 0 4px; word-break: break-word; }}
+p {{ margin: 0 0 16px; color: #8b929a; font-size: 14px; }}
+video {{ width: 100%; border-radius: 8px; background: #000; }}
+a.dl {{ display: block; margin-top: 16px; padding: 14px; border-radius: 8px; background: #1a9fff;
+  color: #fff; text-align: center; font-weight: 600; text-decoration: none; }}
+footer {{ margin-top: 20px; color: #5d6670; font-size: 12px; text-align: center; }}
+</style></head>
+<body><main>
+<h1>{name}</h1>
+<p>{size}</p>
+<video src="clip.mp4" controls playsinline preload="metadata"></video>
+<a class="dl" href="download/{quoted}" download="{name}">Download</a>
+<footer>Shared from a Steam Deck with Better Instant Replay. The link stops working when sharing ends.</footer>
+</main></body></html>
+"""
+
+
+class ShareServer:
+    """Serves one clip to the local network while the Share pop-up is open. Bound to the
+    Deck's own network address only, behind a random token, and only that clip: a small
+    page (preview + Download) and the file. Open for as long as the Share pop-up is; closed
+    when it closes (or stops checking in, see SHARE_POPUP_GONE_SECONDS) or the Deck sleeps. Closing also ends a download that is
+    still running."""
+
+    def __init__(self, clip: Path, ip: str):
+        self.clip = clip
+        self.ip = ip
+        self.size = clip.stat().st_size
+        self.token = secrets.token_urlsafe(16)
+        self.lock = threading.Lock()
+        self.last = time.time()  # last request or chunk sent
+        self.seen = time.time()  # last time the Share pop-up asked for the status
+        self.transfers = 0  # requests sending data right now
+        self.opened = False  # the page was loaded
+        self.progress = 0.0  # furthest point a download has reached, 0..1
+        self.done = False  # a download reached the end
+        self.closed = False
+        self.reason = ""  # why it closed
+        self.httpd: http.server.ThreadingHTTPServer | None = None
+        self.port = 0
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.ip}:{self.port}/{self.token}/"
+
+    def start(self):
+        share = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            timeout = 20  # a phone that stops reading (or a Deck that slept) frees the thread
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                try:
+                    share.handle(self)
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+                    pass
+                except Exception:
+                    logger.exception("share server")
+                    try:
+                        self.send_error(500)
+                    except Exception:
+                        pass
+
+            do_HEAD = do_GET
+
+        self.httpd = http.server.ThreadingHTTPServer((self.ip, 0), Handler)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, name="share-server", daemon=True).start()
+        logger.info(f"Sharing {self.clip.name} on {self.ip}:{self.port}")
+
+    def stop(self, reason: str = "stopped"):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed, self.reason = True, reason
+        httpd, self.httpd = self.httpd, None
+        logger.info(f"Share of {self.clip.name} closed ({reason})")
+
+        def close():
+            try:
+                if httpd:
+                    httpd.shutdown()
+                    httpd.server_close()
+            except Exception:
+                logger.exception("closing the share server")
+        threading.Thread(target=close, name="share-close", daemon=True).start()  # never blocks the caller
+
+    def popup_gone(self) -> bool:
+        with self.lock:
+            return time.time() - self.seen > SHARE_POPUP_GONE_SECONDS
+
+    def status(self) -> dict:
+        with self.lock:
+            self.seen = time.time()
+            if self.closed:
+                state = "closed"
+            elif self.done:
+                state = "done"
+            elif self.transfers and self.progress > 0:
+                state = "downloading"
+            elif self.opened:
+                state = "opened"
+            else:
+                state = "waiting"
+            return {"state": state, "progress": round(self.progress, 3), "reason": self.reason}
+
+    def handle(self, req):
+        if self.closed:
+            return req.send_error(404)
+        path = urllib.parse.urlsplit(req.path).path
+        parts = path.split("/")
+        if len(parts) < 3 or parts[0] != "" or not secrets.compare_digest(parts[1], self.token):
+            return req.send_error(404)
+        rest = "/".join(parts[2:])
+        with self.lock:
+            self.last = time.time()
+        if rest == "":
+            with self.lock:
+                self.opened = True
+            mb = self.size / 1024 ** 2
+            body = SHARE_PAGE.format(
+                name=html.escape(self.clip.name),
+                quoted=urllib.parse.quote(self.clip.name),
+                size=html.escape(f"{mb / 1024:.1f} GB" if mb >= 1024 else f"{max(1, round(mb))} MB"),
+            ).encode("utf-8")
+            req.send_response(200)
+            req.send_header("Content-Type", "text/html; charset=utf-8")
+            req.send_header("Content-Length", str(len(body)))
+            req.send_header("Cache-Control", "no-store")
+            req.send_header("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'")
+            req.end_headers()
+            if req.command != "HEAD":
+                req.wfile.write(body)
+            return
+        download = rest.startswith("download/")
+        if rest != "clip.mp4" and not download:
+            return req.send_error(404)
+        headers = {}
+        if download:
+            headers["Content-Disposition"] = "attachment; filename*=UTF-8''" + urllib.parse.quote(self.clip.name)
+
+        def on_chunk(start, sent):
+            with self.lock:
+                self.last = time.time()
+                if download:
+                    self.progress = max(self.progress, min(1.0, (start + sent) / self.size))
+                    if start + sent >= self.size:
+                        self.done = True
+                return not self.closed
+
+        with self.lock:
+            self.transfers += 1
+        try:
+            ClipServer.send_file(req, self.clip, "video/mp4", headers, on_chunk)
+        finally:
+            with self.lock:
+                self.transfers -= 1
+                self.last = time.time()
 
 
 # --------------------------------------------------------------------------- #
@@ -936,6 +1342,7 @@ class Plugin:
     sleep_mark: float | None = None  # last (sleep-counting clock - monotonic clock)
     strays_stopped: int = 0  # leftover captures stopped since the plugin started
     empty_since: float | None = None  # when the buffer was last seen empty while recording is on
+    share: "ShareServer | None" = None  # the clip being shared to a phone, if any
     buffer_dir: Path | None = None
     saving: bool = False
     watchdog_task: asyncio.Task | None = None
@@ -1382,6 +1789,14 @@ class Plugin:
         while True:
             await asyncio.sleep(3)
             slept = self._slept()
+            try:
+                if Plugin.share and not Plugin.share.closed:
+                    if slept > SLEEP_GAP:
+                        Plugin.share.stop("the Deck slept")
+                    elif Plugin.share.popup_gone():
+                        Plugin.share.stop("the Share pop-up went away")
+            except Exception:
+                logger.exception("share check")
             if slept > SLEEP_GAP:
                 try:
                     await self._after_sleep(slept)
@@ -1801,6 +2216,40 @@ class Plugin:
             Plugin.empty_since = None
         elif Plugin.empty_since is None:
             Plugin.empty_since = time.time()
+
+    # ----------------------------- sharing ------------------------------ #
+
+    async def share_clip(self, path: str):
+        """Start sharing one clip: returns the link and its QR code (rows of 0/1)."""
+        clip = Plugin.clip_server.resolve(path) if Plugin.clip_server else None
+        if not clip:
+            return {"ok": False, "error": "That clip couldn't be found."}
+        if Plugin.share:
+            Plugin.share.stop("another clip was shared")
+            Plugin.share = None
+        ip = lan_address()
+        if not ip:
+            return {"ok": False, "error": "no_network"}
+        try:
+            share = ShareServer(clip, ip)
+            share.start()
+        except Exception as e:
+            logger.exception("share_clip")
+            return {"ok": False, "error": f"Couldn't start sharing: {e}"}
+        Plugin.share = share
+        rows = ["".join("1" if d else "0" for d in row) for row in qr_matrix(share.url)]
+        return {"ok": True, "url": share.url, "qr": rows, "name": clip.name, "size": share.size}
+
+    async def share_status(self):
+        if not Plugin.share:
+            return {"state": "closed", "progress": 0, "reason": ""}
+        return Plugin.share.status()
+
+    async def stop_share(self):
+        if Plugin.share:
+            Plugin.share.stop("closed")
+            Plugin.share = None
+        return {"ok": True}
 
     async def get_state(self):
         buffered = self._buffered_seconds()
@@ -2595,6 +3044,11 @@ class Plugin:
             Plugin.clip_server = None
 
     async def _unload(self):
+        try:
+            if Plugin.share:
+                Plugin.share.stop("plugin unloaded")
+        except Exception:
+            pass
         if Plugin.clip_server:
             try:
                 Plugin.clip_server.stop()

@@ -41,6 +41,9 @@ when you're done.
   thumbnails and a full-screen player.
 - **Trim, rename and favorite.** Cuts are instant and lossless. Favorites move
   into their own folder, which any file manager can see.
+- **Share to your phone.** Press Share on a clip and scan the QR code with your
+  phone's camera to download it straight over WiFi. No cables, no accounts, no
+  uploads.
 - **Recycle Bin.** Removed clips go to the bin first, so they can be restored.
   Nothing is deleted until you empty it.
 - **Survives sleep.** Put the Deck to sleep mid-session and the buffer is
@@ -77,8 +80,16 @@ and **Settings**.
 
 The view button at the top switches between **All clips**, **★ Favorites** and
 the **Recycle Bin**. In the player you can skip around, switch between game,
-mic or both audio tracks, and **Trim** or **Edit** (rename and choose a
+mic or both audio tracks, and **✂ Trim** or **✎ Edit** (rename and choose a
 thumbnail) the clip.
+
+**Sharing:** press the **share** button in the player. A QR code appears; scan
+it with your phone's camera and tap **Download** on the page that opens. The
+pop-up shows the download's progress. Keep it open until the download
+finishes: the link only works while it's showing, and stops when you close it
+or the Deck sleeps. Your phone needs to be on the same WiFi as the Deck. Some
+networks, like public, school or guest WiFi, don't let devices reach each
+other.
 
 ## Settings
 
@@ -148,6 +159,14 @@ plugin's `thumbnails.json` and never written into the clip.
 **Sleep:** on waking, the recording from before the sleep is kept as its own
 part and capture restarts. A clip that spans the sleep is cut from each part
 and joined, so the sleep itself isn't in the clip or counted in the buffer.
+
+**Sharing:** while the Share pop-up is open, a second small web server listens
+on the Deck's own network address only (not every interface), on a random port,
+behind a random token, and serves just that clip: a page with a preview and a
+Download link, and the file with Range support. It closes when the pop-up
+closes (or stops checking in for 30 s), when the Deck sleeps, or when the plugin
+unloads; closing also ends a download in progress. The QR code comes from a
+small encoder in `main.py` (byte mode, error correction level M, versions 1-6).
 
 **Frontend:** `dist/index.js` is a hand-written ES module with no build step.
 It times the hold, plays the tick, shows toasts, and calls `save_clip`.
