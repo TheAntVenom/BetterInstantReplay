@@ -1287,6 +1287,66 @@ def cut_args(files: list[Path], lead: float, length: float, tracks: list[str], c
     return args
 
 
+def screen_nodes(dump: str) -> list[dict]:
+    """Video sources in `pw-dump` output: id, serial, name, description."""
+    try:
+        objs = json.loads(dump)
+    except Exception:
+        return []
+    nodes = []
+    for o in objs if isinstance(objs, list) else []:
+        if not isinstance(o, dict) or o.get("type") != "PipeWire:Interface:Node":
+            continue
+        props = ((o.get("info") or {}).get("props")) or {}
+        if not str(props.get("media.class", "")).startswith("Video/Source"):
+            continue
+        nodes.append({"id": o.get("id"), "serial": props.get("object.serial"),
+                      "name": str(props.get("node.name", "")),
+                      "desc": str(props.get("node.description", "") or props.get("media.name", ""))})
+    return nodes
+
+
+def screen_sizes(dump: str, node_id) -> set | None:
+    """Sizes in a node's Format / EnumFormat params, or None if the node is gone."""
+    try:
+        objs = json.loads(dump)
+    except Exception:
+        return set()
+    for o in objs if isinstance(objs, list) else []:
+        if isinstance(o, dict) and o.get("id") == node_id and o.get("type") == "PipeWire:Interface:Node":
+            sizes = set()
+            params = ((o.get("info") or {}).get("params")) or {}
+            for key in ("Format", "EnumFormat"):
+                for f in params.get(key) or []:
+                    size = f.get("size") if isinstance(f, dict) else None
+                    if isinstance(size, dict) and "default" in size:
+                        size = size["default"]  # a choice: the preferred one
+                    if isinstance(size, dict) and isinstance(size.get("width"), int) and isinstance(size.get("height"), int):
+                        sizes.add((size["width"], size["height"]))
+            return sizes
+    return None
+
+
+CAPS_RE = re.compile(r"pipewiresrc\d*\.GstPad:src: caps = video/x-raw.*?width=\(int\)(\d+), height=\(int\)(\d+)")
+SCREEN_NAG_SECONDS = 60  # toast again this often while the warning stands
+
+
+def caps_sizes(text: str) -> list[tuple[int, int]]:
+    """Picture sizes pipewiresrc got, in order, from gst-launch -v output."""
+    return [(int(w), int(h)) for w, h in CAPS_RE.findall(text)]
+
+
+def pick_screen_node(nodes: list[dict]) -> dict | None:
+    """Gamescope's own node. Left to itself, PipeWire may pick no source at all (seen docked
+    to an external display: "target not found"), or a camera."""
+    for exact in (True, False):
+        for n in nodes:
+            name = n["name"].lower()
+            if (name == "gamescope") if exact else ("gamescope" in name):
+                return n
+    return None
+
+
 def gamescope_running(proc_root: str = "/proc") -> bool:
     """Gaming Mode's compositor. Its screen is what we record; Desktop Mode has none."""
     try:
@@ -1348,6 +1408,16 @@ class Plugin:
     watchdog_task: asyncio.Task | None = None
     probe_report: list[str] = []
     engine_desc: str = ""
+    screen_src: str = ""  # "pipewiresrc" plus its target, for the capture in use
+    screen_note: str = ""  # what was found, for Diagnostics
+    screen_node_id = None  # gamescope's node for the capture in use
+    screen_base = None  # its sizes once the capture is going; a change means a new display
+    screen_now = None
+    screen_changed: bool = False  # the display changed: the picture froze or got squeezed
+    screen_why: str = ""
+    screen_nagged: float = 0.0  # when the last toast went out
+    caps_log_pos: int = 0  # where this capture's lines start in capture.log
+    caps_first = None  # the first picture size this capture got
     audio_codec: str | None = None
     audio_lead: float = 0.0  # seconds the buffer's audio is stamped late (see AUDIO_LEAD)
     audio_tracks: list[str] = []  # audio tracks in the buffer, in order: "game", "mic"
@@ -1567,7 +1637,7 @@ class Plugin:
             return
         variants = self._variants()
         if not variants:
-            Plugin.status, Plugin.error = "error", "No working capture engine found. Open Diagnostics."
+            Plugin.status, Plugin.error = "error", "No working capture engine found. See Settings › Troubleshooting."
             await self._emit_status()
             return
         if Plugin.variant_index >= len(variants):
@@ -1592,12 +1662,13 @@ class Plugin:
         max_files = math.ceil(minutes * 60 / SEGMENT_SECONDS) + 3
         seg_ns = SEGMENT_SECONDS * 1_000_000_000
 
+        await self._find_screen(engine.env)
         if engine.kind == "ffmpeg":
             await self._start_ffmpeg(engine, enc, bdir, max_files)
             return
 
         pipeline = (
-            f"pipewiresrc do-timestamp=true keepalive-time={KEEPALIVE_MS} ! queue max-size-buffers=8 leaky=downstream ! "
+            f"{Plugin.screen_src} do-timestamp=true keepalive-time={KEEPALIVE_MS} ! queue max-size-buffers=8 leaky=downstream ! "
             f"{engine.postproc} ! {enc} ! h264parse config-interval=-1 ! queue ! "
             f"splitmuxsink name=mux muxer=mpegtsmux send-keyframe-requests=true "
             f"max-size-time={seg_ns} max-files={max_files} location={bdir}/seg_%05d.ts"
@@ -1619,12 +1690,13 @@ class Plugin:
                 f"audio/x-raw,rate=48000,channels=2 ! {engine.audio_encoder}{parse} ! queue ! mux.audio_{pad}"
             )
 
-        args = ["gst-launch-1.0", "-e"] + pipeline.split(" ")
+        args = ["gst-launch-1.0", "-e", "-v"] + pipeline.split(" ")
         logger.info(f"Starting capture [{engine.name}]: {' '.join(args)}")
         try:
             log = open(child_log_file(), "ab")
             log.write(f"\n==== {datetime.now()} {engine.name}\n{' '.join(args)}\n".encode())
             log.flush()
+            Plugin.caps_log_pos = log.tell()
             Plugin.proc = await asyncio.create_subprocess_exec(
                 *args, stdout=log, stderr=log, env=engine.env, start_new_session=True,
             )
@@ -1645,10 +1717,81 @@ class Plugin:
         Plugin.status, Plugin.error = "running", ""
         await self._emit_status()
 
+    async def _find_screen(self, env: dict):
+        """Point pipewiresrc at gamescope's node, by serial (target-object) or by id (path,
+        older pipewiresrc). Nothing found: leave the choice to PipeWire, as before."""
+        Plugin.screen_src = "pipewiresrc"
+        Plugin.screen_node_id = Plugin.screen_base = Plugin.screen_now = Plugin.caps_first = None
+        Plugin.screen_changed, Plugin.screen_why = False, ""
+        rc, out = await run_cmd(["pw-dump"], env, timeout=10)
+        nodes = screen_nodes(out) if rc == 0 else []
+        node = pick_screen_node(nodes)
+        listed = ", ".join(f"{n['name'] or '?'} (#{n['id']})" for n in nodes) or "none"
+        if not node:
+            Plugin.screen_note = (f"gamescope's node not found; video sources: {listed}"
+                                  if rc == 0 else f"pw-dump failed: {out.strip()[-120:]}")
+            logger.warning("Screen source: " + Plugin.screen_note)
+            return
+        Plugin.screen_node_id = node["id"]
+        _, info = await run_cmd(["gst-inspect-1.0", "pipewiresrc"], env, timeout=20)
+        if "target-object" in info and node["serial"] is not None:
+            Plugin.screen_src = f"pipewiresrc target-object={node['serial']}"
+        else:
+            Plugin.screen_src = f"pipewiresrc path={node['id']}"
+        Plugin.screen_note = f"{node['name']} (#{node['id']}), via {Plugin.screen_src.split(' ')[1].split('=')[0]}"
+        if len(nodes) > 1:
+            Plugin.screen_note += f"; all video sources: {listed}"
+
+    async def _check_screen(self):
+        """Plugging in or out a display changes gamescope's screen size, and the capture's
+        picture freezes on its last frame (sound goes on). Say so once, so the user can
+        turn recording off and on."""
+        if not Plugin.proc or Plugin.proc.returncode is not None:
+            return
+        if Plugin.screen_changed:
+            if time.time() - Plugin.screen_nagged >= SCREEN_NAG_SECONDS:
+                Plugin.screen_nagged = time.time()
+                await decky.emit("screen_changed")
+            return
+        # 1. What the capture itself got: every picture size, from its log.
+        try:
+            with open(child_log_file(), "rb") as fh:
+                fh.seek(Plugin.caps_log_pos)
+                sizes_seen = caps_sizes(fh.read(4 * 1024 * 1024).decode(errors="replace"))
+        except OSError:
+            sizes_seen = []
+        if sizes_seen:
+            Plugin.caps_first = Plugin.caps_first or sizes_seen[0]
+            other = [z for z in sizes_seen if z != Plugin.caps_first]
+            if other:
+                await self._screen_changed(f"{Plugin.caps_first[0]}x{Plugin.caps_first[1]} -> {other[-1][0]}x{other[-1][1]}")
+                return
+        # 2. What PipeWire says gamescope's screen is.
+        if Plugin.screen_node_id is None or time.time() - Plugin.started_at < 5:
+            return
+        rc, out = await run_cmd(["pw-dump"], Plugin.engine.env if Plugin.engine else clean_env(), timeout=10)
+        if rc != 0:
+            return
+        sizes = screen_sizes(out, Plugin.screen_node_id)
+        Plugin.screen_now = sizes
+        if Plugin.screen_base is None:
+            if sizes:
+                Plugin.screen_base = sizes
+            return
+        if sizes is None or (sizes and sizes != Plugin.screen_base):
+            await self._screen_changed(f"PipeWire: {Plugin.screen_base} -> {sizes}")
+
+    async def _screen_changed(self, why: str):
+        Plugin.screen_changed, Plugin.screen_why = True, why
+        Plugin.screen_nagged = time.time()
+        logger.warning(f"Screen changed while recording: {why}")
+        await decky.emit("screen_changed")
+        await self._emit_status()
+
     async def _screen_caps(self, env: dict) -> tuple[int, int]:
         """Ask pipewiresrc once for the current screen size."""
         rc, out = await run_cmd(
-            ["gst-launch-1.0", "-v", "pipewiresrc", "num-buffers=2", "!", "videoconvert", "!",
+            ["gst-launch-1.0", "-v", *(Plugin.screen_src or "pipewiresrc").split(" "), "num-buffers=2", "!", "videoconvert", "!",
              "video/x-raw,format=BGRx", "!", "fakesink"], env, timeout=15)
         sizes = re.findall(r"width=\(int\)(\d+), height=\(int\)(\d+)", out)
         if sizes:
@@ -1681,9 +1824,10 @@ class Plugin:
             "swconvert": f"{dejitter},scale={bt709},format=nv12,{label},hwupload",
         }.get(variant, f"{dejitter},hwupload,scale_vaapi=format=nv12,{label}")
         gst = (
-            f"gst-launch-1.0 -q pipewiresrc do-timestamp=true keepalive-time={KEEPALIVE_MS} ! videoconvert ! "
-            f"video/x-raw,format=BGRx,width={w},height={h} ! "
-            "queue max-size-buffers=4 leaky=downstream ! fdsink fd=1 sync=false"
+            f"gst-launch-1.0 -v {Plugin.screen_src} do-timestamp=true keepalive-time={KEEPALIVE_MS} ! "
+            f"videoconvert ! videoscale add-borders=true ! "
+            f"video/x-raw,format=BGRx,width={w},height={h},pixel-aspect-ratio=1/1 ! "
+            "queue max-size-buffers=4 leaky=downstream ! fdsink fd=3 sync=false 3>&1 1>&2"
         )
         ff = [
             "ffmpeg", "-hide_banner", "-loglevel", "warning",
@@ -1738,6 +1882,7 @@ class Plugin:
             log = open(child_log_file(), "ab")
             log.write(f"\n==== {datetime.now()} {engine.name} / {variant}\n{cmd}\n".encode())
             log.flush()
+            Plugin.caps_log_pos = log.tell()
             Plugin.proc = await asyncio.create_subprocess_shell(
                 cmd, stdout=log, stderr=log, env=engine.env, start_new_session=True,
             )
@@ -1764,6 +1909,7 @@ class Plugin:
     async def _stop_now(self):
         proc = Plugin.proc
         Plugin.proc = None
+        Plugin.screen_changed = False
         if proc and proc.returncode is None:
             try:
                 os.killpg(proc.pid, signal.SIGINT)
@@ -1812,6 +1958,10 @@ class Plugin:
             except Exception:
                 logger.exception("empty buffer check")
             try:
+                await self._check_screen()
+            except Exception:
+                logger.exception("screen check")
+            try:
                 if Plugin.reader and not Plugin.reader.active:
                     Plugin.reader.scan()  # controller reappears after sleep/resume
             except Exception:
@@ -1833,7 +1983,7 @@ class Plugin:
                         Plugin.variant_index += 1
                         if Plugin.failures >= MAX_START_FAILURES or Plugin.failures >= len(self._variants()):
                             Plugin.status = "error"
-                            Plugin.error = "Capture keeps failing to start. Open Diagnostics and send me the log."
+                            Plugin.error = "Capture keeps failing to start. See Settings › Troubleshooting."
                             await self._emit_status()
                             continue
                     else:
@@ -2265,6 +2415,7 @@ class Plugin:
             "error": Plugin.error,
             "engine": getattr(Plugin, "engine_desc", ""),
             "buffered_seconds": round(buffered),
+            "screen_changed": Plugin.screen_changed,
             "buffer_stalled": Plugin.empty_since is not None and time.time() - Plugin.empty_since >= STALL_HINT_SECONDS,
             "buffer_location": "RAM" if Plugin.buffer_dir and str(Plugin.buffer_dir).startswith("/dev/shm") else "disk",
             "save_locations": locations,
@@ -2956,6 +3107,16 @@ class Plugin:
         rec = [f"Status: {Plugin.status} {Plugin.error}".strip()]
         if getattr(Plugin, "engine_desc", ""):
             rec.append(f"Engine: {Plugin.engine_desc}")
+        if Plugin.screen_note:
+            rec.append(f"Screen source: {Plugin.screen_note}")
+        if Plugin.screen_node_id is not None:
+            show = lambda v: "gone" if v is None else (", ".join(f"{w}x{h}" for w, h in sorted(v)) or "unknown")
+            rec.append(f"Screen size: started {show(Plugin.screen_base) if Plugin.screen_base else 'not read yet'}, "
+                       f"now {show(Plugin.screen_now)}")
+        if Plugin.caps_first:
+            rec.append(f"Capture picture: started {Plugin.caps_first[0]}x{Plugin.caps_first[1]}")
+        if Plugin.screen_changed:
+            rec.append(f"Display changed while recording ({Plugin.screen_why}): turn the buffer off and on")
         groups = set()
         for pid in _capture_scan():
             try:

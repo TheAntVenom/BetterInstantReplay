@@ -88,7 +88,8 @@ function S(key, fallback) {
 
 function toast(title, body, duration) {
   try {
-    api.toaster.toast({ title, body, duration: duration || 3500 });
+    // Says whose toast it is: it can pop up over any game.
+    api.toaster.toast({ title: `Instant Replay - ${title}`, body, duration: duration || 3500 });
   } catch (e) {
     console.error("[BIR] toast failed", e);
   }
@@ -384,7 +385,7 @@ function Content() {
   const st = s.settings;
   const combo = COMBOS[st.combo] || COMBOS.steam_r2;
   let statusText;
-  if (s.status === "running") statusText = `Recording · ${fmt(s.buffered_seconds)} buffered`;
+  if (s.status === "running") statusText = `Recording · ${clock(s.buffered_seconds)} buffered`;
   else if (s.status === "error") statusText = `Error: ${s.error}`;
   else if (s.status === "waiting") statusText = s.error || "Waiting for Gaming Mode";
   else statusText = st.enabled ? "Starting…" : "Off";
@@ -415,6 +416,8 @@ function Content() {
       h(DialogButton, { style: plain, onClick: () => navigate(CLIPS_ROUTE) }, "View clips"),
       h(DialogButton, { style: plain, onClick: () => navigate(SETTINGS_ROUTE) }, "⚙ Settings"))),
     // Recording is on but nothing has reached the buffer for a while (see STALL_HINT_SECONDS).
+    s.screen_changed && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
+      "The display changed, so the recording may be frozen or squeezed. You can still save what came before. Turn Replay buffer off and on to record the new display properly.")),
     s.buffer_stalled && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
       "Replay buffer isn't recording. Try Settings › Troubleshooting › Capture parts › Download, then restart your Deck.")),
   );
@@ -1621,6 +1624,9 @@ function Icon() {
 export default function () {
   refreshState();
   const statusListener = api.addEventListener("status", (s) => setState(s));
+  const screenListener = api.addEventListener("screen_changed", () => {
+    toast("Display changed", "Turn Replay buffer off and on", 8000);
+  });
   try {
     api.routerHook.addRoute(CLIPS_ROUTE, ClipsPage, { exact: true });
     api.routerHook.addRoute(SETTINGS_ROUTE, SettingsPage, { exact: true });
@@ -1655,6 +1661,7 @@ export default function () {
       try { api.routerHook.removeRoute(CLIPS_ROUTE); } catch (e) { /* ignore */ }
       try { api.routerHook.removeRoute(SETTINGS_ROUTE); } catch (e) { /* ignore */ }
       api.removeEventListener("status", statusListener);
+      api.removeEventListener("screen_changed", screenListener);
       api.removeEventListener("combo", comboListener);
       if (hold) { clearInterval(hold.timer); hold = null; setHomeButtons(true); }
     },

@@ -111,6 +111,10 @@ internal drive instead.
 
 - **Gaming Mode only.** In Desktop Mode, the plugin waits and resumes when you
   return to Gaming Mode.
+- **External displays work.** Docked or plugged into a monitor, it records what's
+  on the monitor. If you plug in or unplug a display while recording, the video
+  can freeze or get squeezed: the plugin warns you, and turning **Replay buffer**
+  off and on fixes it. What was recorded before the change can still be saved.
 - **Power off or a flat battery** clears the buffer, since it lives in memory.
   Sleep doesn't.
 - **Something not working?** **Settings › Troubleshooting › Diagnostics**
