@@ -1,54 +1,116 @@
+<div align="center">
+
 # Better Instant Replay
 
-A Decky Loader plugin for the Steam Deck. It keeps a rolling replay buffer
-running in the background. When something good happens, **hold the shortcut
-(Steam + R1 by default)**: every second you hold adds more replay to the clip.
+**Save the last few minutes of gameplay on your Steam Deck, with one held button combo.**
 
-- Hold 1 second → last 1 minute, hold 6 seconds → last 6 minutes (the amount
-  per second is adjustable: 10 s to 2 min).
-- A tick plays every second while you hold. Drop a 1-second `tick.ogg` into
-  `dist/assets/` to replace the built-in beep.
-- When you let go, a Steam toast tells you how long the saved clip is.
-- The clip ends when you **started** holding, so the hold itself isn't in it.
-- Save to internal storage (`~/Videos/Better Instant Replay`) or the SD card.
-- Optional microphone recording, saved as its own audio track (game audio is
-  track 1, the mic is track 2), so you can mute or edit it separately. Pick
-  which mic in Settings › Audio.
-- The quick menu panel holds the replay switch, a quick-save button and
-  **View clips** / **⚙ Settings**. Settings is a full-screen page (Audio,
-  Recording, Shortcut, Troubleshooting). Hold − or + to change the quick-save
-  length faster.
-- **View clips** opens a full-screen Clips page in Gaming Mode: thumbnails of
-  every clip (internal and SD card), a preview player with Game / Mic / Both
-  audio and full screen, favorites and a Recycle Bin. Favoriting moves a clip into a `Favorites`
-  subfolder of its clip folder, and unfavoriting moves it back, so you can
-  manage them in any file manager. **Trim** cuts a clip without re-encoding
-  (a stream copy, every audio track kept, seconds even for long clips): the
-  start snaps to the keyframe before it so the cut is clean, the end can be any
-  frame. The trim is saved as `<name> (trim).mp4`, or replaces the original if
-  you tick "Discard original" (the original then goes to the Recycle Bin, or is
-  deleted, your choice). **Edit** renames a clip and picks its thumbnail from
-  any frame (remembered in the plugin's `thumbnails.json`, never written into
-  the clip).
-- **Recycle** moves a clip into a `Recycle Bin` subfolder of its clip folder
-  (one per drive). **Showing: Recycle Bin** lists them, with **Restore** (back
-  where it came from, favorites back into `Favorites`), **Delete** for good,
-  and **Delete all**. Clips are only ever deleted from there, and the plugin
-  never empties the bin by itself. The backend serves clips to the page from a small web server on
-  `127.0.0.1` (random port and token, clip folders only).
-- **Sleep:** the replay buffer survives putting the Deck to sleep. On waking,
-  recording carries on and a saved clip can reach back past the sleep: the
-  part before it and the part after are joined (the sleep itself isn't in the
-  clip or counted in the buffer length). A Deck that runs completely out of
-  battery loses the buffer, since it lives in RAM.
+![Steam Deck](https://img.shields.io/badge/Steam%20Deck-Gaming%20Mode-1a9fff?style=flat-square)
+![Decky Loader](https://img.shields.io/badge/Decky%20Loader-plugin-6c47ff?style=flat-square)
+![License](https://img.shields.io/badge/license-BSD--3--Clause-4c1?style=flat-square)
 
-## Install (no store needed)
+</div>
 
-1. Download `better-instant-replay.zip` from Releases (or run `./build.sh`).
-2. On the Deck: Decky → Settings → Developer → **Install plugin from ZIP file**
-   (enable Developer mode in Decky's General settings first).
+Better Instant Replay quietly records your game in the background, keeping only
+the most recent stretch. When something worth keeping happens, hold
+**Steam + R1**. Each second you hold reaches one more minute back. Let go, and
+the clip is saved.
+
+No recording to start beforehand, no editing afterwards, and nothing to stop
+when you're done.
 
 ## How it works
+
+| | |
+|---|---|
+| **1. Play** | Recording runs in the background from the moment the Deck is in Gaming Mode. Only the last 10 minutes are kept, in memory, so nothing fills up your storage. |
+| **2. Hold** | Hold **Steam + R1**. A tick plays every second you hold, and each tick adds another minute to the clip. |
+| **3. Release** | Let go, and a notification confirms the clip and its length. It ends the moment you *started* holding, so the button press isn't in it. |
+
+> **Example:** hold for 3 ticks and you get the last 3 minutes before you
+> pressed. A quick tap does nothing, and Steam behaves as usual.
+
+## Features
+
+- **Hold to save.** The length of the hold sets the length of the clip, up to
+  the whole buffer. How much each second adds is up to you.
+- **Hardware-encoded capture.** Recording runs on the Deck's GPU, so it has no
+  noticeable effect on game performance.
+- **Game audio and microphone.** Your mic can be recorded as its own audio
+  track, so you can mute or edit it separately later.
+- **Clips page.** Browse every clip from internal storage and the SD card, with
+  thumbnails and a full-screen player.
+- **Trim, rename and favorite.** Cuts are instant and lossless. Favorites move
+  into their own folder, which any file manager can see.
+- **Recycle Bin.** Removed clips go to the bin first, so they can be restored.
+  Nothing is deleted until you empty it.
+- **Survives sleep.** Put the Deck to sleep mid-session and the buffer is
+  still there when you wake it. Clips can reach back across the sleep, in sync.
+- **Ready-to-share files.** Standard `.mp4` files named after the game, with
+  the date and length, for example `Elden Ring 2026-12-04 19-59-32 (1m30s).mp4`.
+
+## Install
+
+1. In Decky Loader, open **Settings › General** and turn on **Developer mode**.
+2. Download `better-instant-replay.zip` from the
+   [latest release](../../releases/latest) and copy it to your Deck.
+3. In Decky, open **Settings › Developer › Install plugin from ZIP file** and
+   pick the zip.
+
+The first time it runs, the plugin downloads two missing GStreamer packages
+from SteamOS's own repositories so it can use the best capture method. Nothing
+is installed system-wide, and no password or root access is needed.
+
+## Using it
+
+**The quick access panel** (the **···** button, then the Decky tab) has the
+replay on/off switch, a quick-save control (**−** / **+** set the length,
+pressing the time saves that much right away), and links to **View clips**
+and **Settings**.
+
+**The Clips page** shows every clip as a grid of thumbnails.
+
+| Button | On a clip | In the Recycle Bin |
+|---|---|---|
+| **A** | Play | Play |
+| **X** | Recycle | Delete for good |
+| **☰** | Favorite / unfavorite | Restore |
+
+The view button at the top switches between **All clips**, **★ Favorites** and
+the **Recycle Bin**. In the player you can skip around, switch between game,
+mic or both audio tracks, and **Trim** or **Edit** (rename and choose a
+thumbnail) the clip.
+
+## Settings
+
+| Setting | Options | Default |
+|---|---|---|
+| Button combo | Steam + R1, Steam + L1, Steam + Start, L4 + R4, L5 + R5 | Steam + R1 |
+| 1 second held = | 10 s, 15 s, 30 s, 1 min, 1.5 min, 2 min of replay | 1 min |
+| Longest replay | 5, 10, 15, 20 or 30 minutes | 10 min |
+| Video quality | 4 to 16 Mbps | 8 Mbps |
+| Save clips to | Internal storage or SD card | `~/Videos/Better Instant Replay` |
+| Game audio | On / off | On |
+| Microphone | Off, or any connected mic | Off |
+| Tick sound | On / off | On |
+
+Buffers of 10 minutes or less are kept in RAM. Longer ones are kept on the
+internal drive instead.
+
+## Good to know
+
+- **Gaming Mode only.** In Desktop Mode, the plugin waits and resumes when you
+  return to Gaming Mode.
+- **Power off or a flat battery** clears the buffer, since it lives in memory.
+  Sleep doesn't.
+- **Something not working?** **Settings › Troubleshooting › Diagnostics**
+  shows what the plugin sees. Every section can be copied with the controller.
+  If the button combo isn't being detected, the panel says so at the top.
+- **Custom tick sound:** put a 1-second `tick.ogg` in `dist/assets/` inside
+  the plugin's folder.
+
+---
+
+## Technical details
 
 The backend (`main.py`) keeps a rolling buffer of 2-second MPEG-TS segments in
 RAM (`/dev/shm`), or on internal storage for buffers over 10 minutes. Saving
@@ -66,25 +128,32 @@ encoder) or `gst-libav` (AAC). On first run the plugin starts with method 2,
 then downloads those two packages from the same SteamOS repositories your
 Deck uses (read from `/etc/pacman.conf`). It checks them against the
 repository's SHA-256 sums, unpacks them into the plugin's data folder, and
-switches to method 1. Nothing is installed system-wide and no root is needed.
-If the server's version doesn't match your installed GStreamer, it downloads
-the full matching GStreamer stack instead. **Settings › Troubleshooting ›
-Capture parts** re-runs this.
+switches to method 1. If the server's version doesn't match your installed
+GStreamer, it downloads the full matching GStreamer stack instead.
+**Settings › Troubleshooting › Capture parts** re-runs this.
 
-Buttons: Steam removed `SteamClient.Input.RegisterForControllerStateChanges`
+**Buttons:** Steam removed `SteamClient.Input.RegisterForControllerStateChanges`
 (the reason the old Decky Recorder broke), and its replacement only reports
 input while Steam's own UI has focus. So the backend reads the Deck's built-in
 controller directly from `/dev/hidraw*` (Valve 28de:1205, state report 0x09,
 button bits at bytes 8–15) as the deck user, alongside Steam, and sends
 press/release events to the frontend.
 
-The frontend (`dist/index.js`) is a hand-written ES module with no build step.
+**Clips page:** the backend serves clips to the page from a small web server
+on `127.0.0.1` (random port and token, clip folders only). Trims are stream
+copies: the start snaps to the keyframe before it, the end can be any frame,
+and every audio track is kept. Chosen thumbnails are remembered in the
+plugin's `thumbnails.json` and never written into the clip.
+
+**Sleep:** on waking, the recording from before the sleep is kept as its own
+part and capture restarts. A clip that spans the sleep is cut from each part
+and joined, so the sleep itself isn't in the clip or counted in the buffer.
+
+**Frontend:** `dist/index.js` is a hand-written ES module with no build step.
 It times the hold, plays the tick, shows toasts, and calls `save_clip`.
 
-Troubleshooting is in **Settings › Troubleshooting**: **Diagnostics** shows which
-capture parts SteamOS has, whether the controller is being read, the frame
-timing and colour of your newest clip, and the last lines of the capture log.
-If the button combo isn't detected, the panel says so at the top.
+**Building:** `./build.sh` produces `out/better-instant-replay.zip`. Pushing a
+`v*` tag builds the zip on GitHub and attaches it to a release.
 
 ## Credits
 
