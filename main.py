@@ -38,6 +38,9 @@ PARTS_DIR = "parts"
 # The Deck counts as having slept when the clock that keeps running during sleep gets
 # this many seconds ahead of the one that stops.
 SLEEP_GAP = 2.0
+# The panel suggests the Troubleshooting step once the buffer has stayed empty this long
+# while recording is switched on (Desktop Mode, where nothing is recorded, doesn't count).
+STALL_HINT_SECONDS = 15
 # Engine 2 stamps its audio this much later than it really is, and saving shifts it back.
 # ffmpeg keeps its outputs in step: when the video is more than ~0.1 s ahead of an audio
 # track it stops reading the video, and the screen grab drops the frames that pile up. Game
@@ -58,7 +61,7 @@ DEFAULTS = {
     "save_dir": "",  # "" = internal default folder
     "tick_sound": True,
     "hold_toasts": True,
-    "video_bitrate_kbps": 8000,
+    "video_bitrate_kbps": 12000,
     "record_audio": True,
     "record_mic": False,
     "mic_source": "",  # "" = default microphone, otherwise a PulseAudio/PipeWire source name
@@ -932,6 +935,7 @@ class Plugin:
     capture_lock: asyncio.Lock | None = None  # one start / stop at a time
     sleep_mark: float | None = None  # last (sleep-counting clock - monotonic clock)
     strays_stopped: int = 0  # leftover captures stopped since the plugin started
+    empty_since: float | None = None  # when the buffer was last seen empty while recording is on
     buffer_dir: Path | None = None
     saving: bool = False
     watchdog_task: asyncio.Task | None = None
@@ -1041,7 +1045,7 @@ class Plugin:
                     if not audio_enc and await self._has_element("opusenc", env):
                         audio_enc, audio_codec = "opusenc bitrate=128000", "opus"
                 for name, post, enc in options:
-                    kbps = int(Plugin.settings.get("video_bitrate_kbps", 8000))
+                    kbps = int(Plugin.settings.get("video_bitrate_kbps", 12000))
                     e = Engine(name, env, post, encoder_variants(enc, kbps))
                     e.audio_encoder, e.audio_codec = audio_enc, audio_codec
                     engines.append(e)
@@ -1249,7 +1253,7 @@ class Plugin:
     async def _start_ffmpeg(self, engine: Engine, variant: str, bdir: Path, max_files: int):
         """GStreamer grabs gamescope's screen (raw frames), ffmpeg encodes on the GPU."""
         w, h = await self._screen_caps(engine.env)
-        kbps = int(Plugin.settings.get("video_bitrate_kbps", 8000))
+        kbps = int(Plugin.settings.get("video_bitrate_kbps", 12000))
         use_audio = bool(Plugin.settings.get("record_audio", True)) and engine.audio_encoder
         # Frame timing: ffmpeg can only stamp raw frames with the time it reads them from the
         # pipe, and they arrive in bunches (several with the same time, then a gap), which
@@ -1388,6 +1392,10 @@ class Plugin:
                 self._prune_parts()
             except Exception:
                 logger.exception("prune parts")
+            try:
+                self._track_empty_buffer()
+            except Exception:
+                logger.exception("empty buffer check")
             try:
                 if Plugin.reader and not Plugin.reader.active:
                     Plugin.reader.scan()  # controller reappears after sleep/resume
@@ -1781,9 +1789,21 @@ class Plugin:
 
     # ----------------------------- frontend API ------------------------- #
 
-    async def get_state(self):
+    def _buffered_seconds(self) -> float:
         timed = self._all_timed() if Plugin.status == "running" else []
-        buffered = (timed[-1][1] - timed[0][0]) if timed else 0  # recorded time, sleeps left out
+        return (timed[-1][1] - timed[0][0]) if timed else 0  # recorded time, sleeps left out
+
+    def _track_empty_buffer(self):
+        """Note how long recording has been switched on with nothing in the buffer. Only
+        noted, nothing is done about it: the panel shows a hint (see get_state)."""
+        trying = Plugin.settings.get("enabled", True) and Plugin.status != "waiting"
+        if not trying or round(self._buffered_seconds()) > 0:
+            Plugin.empty_since = None
+        elif Plugin.empty_since is None:
+            Plugin.empty_since = time.time()
+
+    async def get_state(self):
+        buffered = self._buffered_seconds()
         locations = [{"label": "Internal storage", "path": ""}]
         for m in removable_mounts():
             locations.append({"label": m["label"], "path": str(Path(m["mount"]) / "Better Instant Replay")})
@@ -1796,6 +1816,7 @@ class Plugin:
             "error": Plugin.error,
             "engine": getattr(Plugin, "engine_desc", ""),
             "buffered_seconds": round(buffered),
+            "buffer_stalled": Plugin.empty_since is not None and time.time() - Plugin.empty_since >= STALL_HINT_SECONDS,
             "buffer_location": "RAM" if Plugin.buffer_dir and str(Plugin.buffer_dir).startswith("/dev/shm") else "disk",
             "save_locations": locations,
             "default_save_dir": default_save_dir(),

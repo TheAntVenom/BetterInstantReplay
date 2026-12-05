@@ -87,7 +87,7 @@ thumbnail) the clip.
 | Button combo | Steam + R2, Steam + R1, Steam + L1, Steam + Start, L4 + R4, L5 + R5 | Steam + R2 |
 | 1 second held = | 10 s, 15 s, 30 s, 1 min, 1.5 min, 2 min of replay | 1 min |
 | Longest replay | 5, 10, 15, 20 or 30 minutes | 10 min |
-| Video quality | 4 to 16 Mbps | 8 Mbps |
+| Video quality | 4 to 16 Mbps | 12 Mbps |
 | Save clips to | Internal storage or SD card | `~/Videos/Better Instant Replay` |
 | Game audio | On / off | On |
 | Microphone | Off, or any connected mic | Off |

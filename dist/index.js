@@ -414,6 +414,9 @@ function Content() {
     row(h(Focusable, { style: { display: "flex", gap: "6px", width: "100%", marginTop: "6px" }, "flow-children": "horizontal" },
       h(DialogButton, { style: plain, onClick: () => navigate(CLIPS_ROUTE) }, "View clips"),
       h(DialogButton, { style: plain, onClick: () => navigate(SETTINGS_ROUTE) }, "⚙ Settings"))),
+    // Recording is on but nothing has reached the buffer for a while (see STALL_HINT_SECONDS).
+    s.buffer_stalled && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
+      "Replay buffer isn't recording. Try Settings › Troubleshooting › Capture parts › Download, then restart your Deck.")),
   );
 }
 
