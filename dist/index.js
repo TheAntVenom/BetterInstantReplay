@@ -33,6 +33,12 @@ const COMBOS = {
 };
 
 const PER_TICK_OPTIONS = [10, 15, 30, 60, 90, 120];
+const TICK_MS_OPTIONS = [[1000, "1 second"], [500, "0.5 seconds"], [250, "0.25 seconds"]];
+
+function tickMs() {
+  const v = S("tick_ms", 1000);
+  return TICK_MS_OPTIONS.some(([ms]) => ms === v) ? v : 1000;
+}
 const BUFFER_OPTIONS = [5, 10, 15, 20, 30];
 const BITRATE_OPTIONS = [4000, 6000, 8000, 12000, 16000];
 
@@ -184,7 +190,7 @@ function setHomeButtons(enabled) {
 function onComboDown(ctrl) {
   hold = { start: Date.now(), ctrl, ticks: 0, timer: null };
   setHomeButtons(false);
-  hold.timer = setInterval(onTick, 1000);
+  hold.timer = setInterval(onTick, tickMs());
 }
 
 function onTick() {
@@ -438,15 +444,22 @@ function ShortcutSettings({ s, set }) {
       onChange: (o) => set({ combo: o.data }),
     }),
     h(DropdownItem, {
-      label: "1 second held =",
-      description: "How much replay each second of holding adds.",
+      label: "Tick every",
+      description: "How often a tick comes while you hold. Faster ticks reach long clips sooner.",
+      rgOptions: TICK_MS_OPTIONS.map(([ms, label]) => ({ data: ms, label })),
+      selectedOption: st.tick_ms || 1000,
+      onChange: (o) => set({ tick_ms: o.data }),
+    }),
+    h(DropdownItem, {
+      label: "Each tick adds",
+      description: "How much replay each tick adds to the clip.",
       rgOptions: PER_TICK_OPTIONS.map((v) => ({ data: v, label: fmt(v) })),
       selectedOption: st.seconds_per_tick,
       onChange: (o) => set({ seconds_per_tick: o.data }),
     }),
     h(ToggleField, {
       label: "Tick sound",
-      description: "A tick for each second you hold, so you can count without looking.",
+      description: "A sound for each tick, so you can count without looking.",
       checked: !!st.tick_sound,
       onChange: (v) => { set({ tick_sound: v }); if (v) playTick(); },
     }),

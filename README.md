@@ -23,7 +23,7 @@ when you're done.
 | | |
 |---|---|
 | **1. Play** | Recording runs in the background from the moment the Deck is in Gaming Mode. Only the last 10 minutes are kept, in memory, so nothing fills up your storage. |
-| **2. Hold** | Hold **Steam + R2**. A tick plays every second you hold, and each tick adds another minute to the clip. |
+| **2. Hold** | Hold **Steam + R2**. A tick plays every second you hold (or every half or quarter second, if you choose), and each tick adds another minute to the clip. |
 | **3. Release** | Let go, and a notification confirms the clip and its length. It ends the moment you *started* holding, so the button press isn't in it. |
 
 > **Example:** hold for 3 ticks and you get the last 3 minutes before you
@@ -32,7 +32,8 @@ when you're done.
 ## Features
 
 - **Hold to save.** The length of the hold sets the length of the clip, up to
-  the whole buffer. How much each second adds is up to you.
+  the whole buffer. How fast the ticks come, and how much each one adds, are up
+  to you.
 - **Hardware-encoded capture.** Recording runs on the Deck's GPU, so it has no
   noticeable effect on game performance.
 - **Game audio and microphone.** Your mic can be recorded as its own audio
@@ -102,7 +103,8 @@ other.
 | Setting | Options | Default |
 |---|---|---|
 | Button combo | Steam + R2, Steam + R1, Steam + L1, Steam + Start, L4 + R4, L5 + R5 | Steam + R2 |
-| 1 second held = | 10 s, 15 s, 30 s, 1 min, 1.5 min, 2 min of replay | 1 min |
+| Tick every | 1, 0.5 or 0.25 seconds | 1 second |
+| Each tick adds | 10 s, 15 s, 30 s, 1 min, 1.5 min, 2 min of replay | 1 min |
 | Longest replay | 5, 10, 15, 20 or 30 minutes | 10 min |
 | Video quality | 4 to 16 Mbps | 12 Mbps |
 | Save clips to | Internal storage or SD card | `~/Videos/Better Instant Replay` |
