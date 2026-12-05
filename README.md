@@ -54,10 +54,16 @@ when you're done.
 ## Install
 
 1. In Decky Loader, open **Settings › General** and turn on **Developer mode**.
-2. Download `better-instant-replay.zip` from the
-   [latest release](../../releases/latest) and copy it to your Deck.
-3. In Decky, open **Settings › Developer › Install plugin from ZIP file** and
-   pick the zip.
+2. Open **Settings › Developer**. In the **Install Plugin from URL** box, under
+   **Install Plugin from ZIP File**, paste this link and press **Install**:
+   ```
+   https://github.com/TheAntVenom/BetterInstantReplay/releases/latest/download/better-instant-replay.zip
+   ```
+   The link always points to the newest release, so it updates the plugin too.
+
+Or install from a file: download `better-instant-replay.zip` from the
+[latest release](../../releases/latest), copy it to your Deck, then use
+**Install Plugin from ZIP File** and pick the zip.
 
 The first time it runs, the plugin downloads two missing GStreamer packages
 from SteamOS's own repositories so it can use the best capture method. Nothing
