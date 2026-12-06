@@ -31,8 +31,8 @@ the last three minutes. The tick speed and length are up to you.
   Recycle Bin, so nothing is lost by accident.
 - **Quick edits.** Trim instantly without losing quality, rename, and pick your
   own thumbnail.
-- **Send to your phone.** Scan a QR code and the clip downloads over WiFi. No
-  cables, accounts or uploads.
+- **Share over WiFi.** Scan a QR code, or open the link on any device on your
+  WiFi, and the clip downloads. No cables, accounts or uploads.
 - **Survives sleep.** Close the Deck mid-session and your replay is still there
   when you wake it.
 - **Ready to share.** Normal `.mp4` files named after the game, like
