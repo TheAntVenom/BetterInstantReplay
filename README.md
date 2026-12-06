@@ -2,7 +2,7 @@
 
 # Better Instant Replay
 
-**Instant replay for the Steam Deck. Always recording, never in the way.**
+**Instant replay for the Steam Deck. Better than Valve's Game Recording.**
 
 ![Steam Deck](https://img.shields.io/badge/Steam%20Deck-Gaming%20Mode-1a9fff?style=flat-square)
 ![Decky Loader](https://img.shields.io/badge/Decky%20Loader-plugin-6c47ff?style=flat-square)
