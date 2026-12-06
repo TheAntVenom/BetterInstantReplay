@@ -72,6 +72,7 @@ DEFAULTS = {
     "record_mic": False,
     "mic_source": "",  # "" = default microphone, otherwise a PulseAudio/PipeWire source name
     "quick_save_seconds": 30,  # the panel's [ − 0:30 + ] quick-save length
+    "update_check": True,  # look for a newer release about once a day
 }
 
 # Settings that need the capture pipeline restarted when they change.
@@ -139,6 +140,43 @@ async def run_cmd(args: list[str], env: dict, timeout: float = 15.0) -> tuple[in
         proc.kill()
         return 124, "timed out"
     return proc.returncode, (out or b"").decode(errors="replace")
+
+
+# --------------------------------------------------------------------------- #
+# Update check. Decky only reports updates for plugins from its store, so the
+# plugin looks for itself: GitHub's "latest release" page redirects to the
+# newest tag (…/releases/tag/v0.6.3), and that redirect is all we read. It's the
+# normal website, not GitHub's API, so the API's 60-an-hour limit doesn't apply.
+# Nothing is ever downloaded or installed: the user pastes LATEST_ZIP_URL into
+# Decky's "Install Plugin from URL" themselves.
+# --------------------------------------------------------------------------- #
+
+RELEASES_URL = "https://github.com/TheAntVenom/BetterInstantReplay/releases"
+LATEST_ZIP_URL = RELEASES_URL + "/latest/download/better-instant-replay.zip"
+UPDATE_EVERY = 24 * 3600  # automatic checks
+UPDATE_COOLDOWN = 60  # a manual check this soon after the last one reuses its result
+TAG_RE = re.compile(r"/releases/tag/v?(\d+\.\d+\.\d+[0-9A-Za-z.\-]*)/?$")
+
+
+def installed_version() -> str:
+    try:
+        return json.loads((Path(__file__).resolve().parent / "package.json").read_text())["version"]
+    except Exception:
+        return str(getattr(decky, "DECKY_PLUGIN_VERSION", "") or "?")
+
+
+def version_key(v: str) -> tuple:
+    """Orders versions: 0.6.3-b2 < 0.6.3 < 0.6.10. Unreadable ones sort lowest."""
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)(?:-b(?:eta)?(\d+))?", (v or "").strip())
+    if not m:
+        return (-1,)
+    beta = int(m.group(4)) if m.group(4) else math.inf  # a release beats its betas
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), beta)
+
+
+def tag_from_redirect(url: str) -> str:
+    m = TAG_RE.search((url or "").strip())
+    return m.group(1) if m else ""
 
 
 def fmt_duration(seconds: float) -> str:
@@ -1407,6 +1445,10 @@ class Plugin:
     buffer_dir: Path | None = None
     saving: bool = False
     watchdog_task: asyncio.Task | None = None
+    update_task: asyncio.Task | None = None
+    # Last update check: {"latest", "checked_at", "error"}, kept in update.json.
+    update: dict = {}
+    update_checking: bool = False
     probe_report: list[str] = []
     engine_desc: str = ""
     screen_src: str = ""  # "pipewiresrc" plus its target, for the capture in use
@@ -1425,6 +1467,8 @@ class Plugin:
     mic_note: str = ""
     clip_server: "ClipServer | None" = None
     probe_cache: dict = {}  # clip path -> (cache_key, {"duration", "audio_tracks"})
+    probe_cache_loaded: bool = False  # read from probe.json once, so a reboot doesn't re-probe every clip
+    probe_cache_dirty: bool = False
     busy_clips: set = set()  # clips being trimmed / deleted / moved right now
     thumb_times: dict | None = None  # clip path -> chosen thumbnail time (thumbnails.json)
     download_msg: str = ""
@@ -2402,6 +2446,75 @@ class Plugin:
             Plugin.share = None
         return {"ok": True}
 
+    # ------------------------------ updates ----------------------------- #
+
+    def _update_file(self) -> Path:
+        return Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "update.json"
+
+    def _update_state(self) -> dict:
+        u = Plugin.update or {}
+        installed = installed_version()
+        latest = u.get("latest") or ""
+        return {
+            "installed": installed,
+            "latest": latest,
+            "available": bool(latest) and version_key(latest) > version_key(installed),
+            "checked_at": u.get("checked_at") or 0,
+            "error": u.get("error") or "",
+            "checking": Plugin.update_checking,
+            "zip_url": LATEST_ZIP_URL,
+        }
+
+    async def _check_update(self) -> None:
+        if Plugin.update_checking:
+            return
+        Plugin.update_checking = True
+        try:
+            # -w prints where the page redirects to without following it.
+            rc, out = await run_cmd(
+                ["curl", "-sS", "-o", "/dev/null", "--connect-timeout", "10", "--max-time", "20",
+                 "-w", "%{redirect_url}", RELEASES_URL + "/latest"],
+                clean_env(), timeout=30,
+            )
+            tag = tag_from_redirect(out) if rc == 0 else ""
+            u = dict(Plugin.update or {})
+            u["checked_at"] = time.time()
+            if tag:
+                u["latest"], u["error"] = tag, ""
+            else:
+                logger.warning(f"update check failed (rc {rc}): {out.strip()[-200:]}")
+                u["error"] = ("Couldn't reach GitHub. Check the Deck is online." if rc != 0
+                              else "GitHub didn't say which release is newest.")
+            Plugin.update = u
+            try:
+                self._update_file().write_text(json.dumps(u))
+            except Exception:
+                logger.exception("saving update.json")
+        finally:
+            Plugin.update_checking = False
+
+    async def _update_loop(self) -> None:
+        try:
+            Plugin.update = json.loads(self._update_file().read_text())
+        except Exception:
+            Plugin.update = {}
+        await asyncio.sleep(30)  # let capture start and the network come up first
+        while True:
+            try:
+                due = time.time() - (Plugin.update.get("checked_at") or 0) >= UPDATE_EVERY
+                if Plugin.settings.get("update_check", True) and due:
+                    await self._check_update()
+            except Exception:
+                logger.exception("update check")
+            await asyncio.sleep(600)
+
+    async def check_for_update(self):
+        """The Check now button. Within UPDATE_COOLDOWN of the last check, reuse that result."""
+        last = (Plugin.update or {}).get("checked_at") or 0
+        if time.time() - last >= UPDATE_COOLDOWN:
+            await self._check_update()
+        return await self.get_state()
+
     async def get_state(self):
         buffered = self._buffered_seconds()
         locations = [{"label": "Internal storage", "path": ""}]
@@ -2428,6 +2541,7 @@ class Plugin:
             "last_download": Plugin.last_download,
             "audio_tracks": Plugin.audio_tracks,
             "mic_note": Plugin.mic_note,
+            "update": self._update_state(),
         }
 
     # ----------------------------- clips page --------------------------- #
@@ -2563,7 +2677,47 @@ class Plugin:
         except Exception:
             pass
         Plugin.probe_cache[str(path)] = (key, info)
+        Plugin.probe_cache_dirty = True
         return info
+
+    # Lengths and track counts survive a reboot in probe.json, so the Clips page doesn't
+    # have to run ffprobe on every clip again (slow with a hundred clips).
+    def _probe_file(self) -> Path:
+        return Path(decky.DECKY_PLUGIN_RUNTIME_DIR) / "cache" / "probe.json"
+
+    def _load_probe_cache(self):
+        if Plugin.probe_cache_loaded:
+            return
+        Plugin.probe_cache_loaded = True
+        try:
+            saved = json.loads(self._probe_file().read_text())
+            for path, (key, info) in saved.items():
+                Plugin.probe_cache.setdefault(path, (key, info))
+        except FileNotFoundError:
+            pass
+        except Exception:
+            logger.exception("reading probe.json")
+
+    def _save_probe_cache(self):
+        if not Plugin.probe_cache_dirty:
+            return
+        Plugin.probe_cache_dirty = False
+        try:
+            f = self._probe_file()
+            f.parent.mkdir(parents=True, exist_ok=True)
+            keep = {p: v for p, v in Plugin.probe_cache.items() if os.path.exists(p)}
+            tmp = f.with_name(".probe.json.tmp")
+            tmp.write_text(json.dumps(keep))
+            os.replace(tmp, f)
+        except Exception:
+            logger.exception("saving probe.json")
+
+    def _cached_probe(self, path: Path) -> dict | None:
+        hit = Plugin.probe_cache.get(str(path))
+        try:
+            return hit[1] if hit and hit[0] == cache_key(path) else None
+        except OSError:
+            return None
 
     async def list_clips(self):
         """Saved clips, newest first, with URLs for the Clips page."""
@@ -2591,18 +2745,52 @@ class Plugin:
                                   "size": st.st_size, "location": where, "favorite": kind == "fav",
                                   "recycled": kind == "bin", "thumb": self._thumb_time(f)})
         clips.sort(key=lambda c: c["mtime"], reverse=True)
-        sem = asyncio.Semaphore(4)
-
-        async def fill(c):
-            async with sem:
-                try:
-                    c.update(await self._probe_clip(Path(c["path"])))
-                except Exception:
-                    c.update({"duration": 0.0, "audio_tracks": 0})
-
-        await asyncio.gather(*(fill(c) for c in clips))
+        # Only what's already known: the page shows the list at once and asks
+        # probe_clips for the rest a few at a time ("duration": None until then).
+        self._load_probe_cache()
+        for c in clips:
+            c.update(self._cached_probe(Path(c["path"])) or {"duration": None, "audio_tracks": 0})
         server = Plugin.clip_server
         return {"base": server.base if server and server.httpd else "", "clips": clips}
+
+    async def probe_clips(self, paths: list):
+        """Length and audio tracks for clips the list didn't know yet: {path: info}."""
+        self._load_probe_cache()
+        server = Plugin.clip_server
+        sem = asyncio.Semaphore(4)
+        out = {}
+
+        async def one(p):
+            clip = server.resolve(p) if server else None
+            if not clip:
+                return
+            async with sem:
+                try:
+                    out[p] = await self._probe_clip(Path(p))  # keyed as the list names it
+                except Exception:
+                    out[p] = {"duration": 0.0, "audio_tracks": 0}
+
+        await asyncio.gather(*(one(p) for p in (paths or [])[:16]))
+        self._save_probe_cache()
+        return out
+
+    async def clip_info(self, path: str):
+        """Details for the player's hidden info panel."""
+        server = Plugin.clip_server
+        clip = server.resolve(path) if server else None
+        if not clip:
+            return {"ok": False, "error": "Clip not found"}
+        rc, out = await run_cmd(["ffprobe", "-v", "error", "-show_entries",
+                                 "format=duration,bit_rate:stream=codec_type,codec_name,width,height,"
+                                 "avg_frame_rate,sample_rate,channels,bit_rate",
+                                 "-of", "json", str(clip)], clean_env(), timeout=20)
+        try:
+            j = json.loads(out) if rc == 0 else {}
+        except Exception:
+            j = {}
+        st = clip.stat()
+        return {"ok": True, "path": str(clip), "size": st.st_size, "mtime": st.st_mtime,
+                "format": j.get("format", {}), "streams": j.get("streams", [])}
 
     async def _locked(self, path: str, work):
         """Run work() only if nothing else is changing this clip. A second request
@@ -3197,6 +3385,7 @@ class Plugin:
             logger.exception("button reader")
         Plugin.watchdog_task = loop.create_task(self._watchdog())
         loop.create_task(self._auto_download())
+        Plugin.update_task = loop.create_task(self._update_loop())
         try:
             Plugin.clip_server = ClipServer(self._clip_roots, self._thumb_time)
             Plugin.clip_server.start()
@@ -3219,6 +3408,12 @@ class Plugin:
             Plugin.clip_server = None
         if Plugin.watchdog_task:
             Plugin.watchdog_task.cancel()
+        if Plugin.update_task:
+            Plugin.update_task.cancel()
+        try:
+            self._save_probe_cache()
+        except Exception:
+            pass
         if Plugin.reader:
             Plugin.reader.close()
         await self._stop()
