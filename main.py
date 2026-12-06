@@ -683,6 +683,10 @@ def drop_cached(path: Path):
                 pass
 
 
+CACHE_UNUSED_DAYS = 30  # cache files of clips we can't see are deleted after this long unused
+TIDY_EVERY = 600  # seconds between tidy-ups (they run after the Clips page lists clips)
+
+
 def cached_name(path: Path, ext: str) -> str:
     # Prefix with a hash of the path alone so drop_cached can find every version.
     return f"{hashlib.sha1(str(path).encode()).hexdigest()[:12]}-{cache_key(path)}{ext}"
@@ -774,6 +778,10 @@ class ClipServer:
 
     def ffmpeg(self, args: list[str], out: Path, timeout: float) -> Path | None:
         if out.exists() and out.stat().st_size > 0:
+            try:
+                os.utime(out)  # last used: the cache tidy-up keeps what's still in use
+            except OSError:
+                pass
             return out
         tmp = out.with_name(out.stem + ".part" + out.suffix)
         with self.gen_lock:
@@ -1467,6 +1475,7 @@ class Plugin:
     mic_note: str = ""
     clip_server: "ClipServer | None" = None
     probe_cache: dict = {}  # clip path -> (cache_key, {"duration", "audio_tracks"})
+    tidy_at: float = 0.0  # when thumbnails / cache were last tidied
     probe_cache_loaded: bool = False  # read from probe.json once, so a reboot doesn't re-probe every clip
     probe_cache_dirty: bool = False
     busy_clips: set = set()  # clips being trimmed / deleted / moved right now
@@ -2576,11 +2585,10 @@ class Plugin:
         try:
             f = Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "thumbnails.json"
             f.parent.mkdir(parents=True, exist_ok=True)
-            # Forget clips deleted by hand, but keep entries whose folder is missing
-            # (an SD card that isn't inserted right now).
-            Plugin.thumb_times = {k: v for k, v in self._thumbs().items()
-                                  if os.path.isfile(k) or not os.path.isdir(os.path.dirname(k))}
-            f.write_text(json.dumps(Plugin.thumb_times, indent=1), encoding="utf-8")
+            # Saving never forgets anything. A clip that's missing may be on an SD card that
+            # isn't in (or another card with the same name is in), and each entry is a few
+            # bytes, so frames of missing clips are kept: the clip gets its frame back if it returns.
+            f.write_text(json.dumps(self._thumbs(), indent=1), encoding="utf-8")
         except Exception:
             logger.exception("Could not save thumbnails.json")
 
@@ -2750,8 +2758,60 @@ class Plugin:
         self._load_probe_cache()
         for c in clips:
             c.update(self._cached_probe(Path(c["path"])) or {"duration": None, "audio_tracks": 0})
+        if time.time() - Plugin.tidy_at >= TIDY_EVERY:
+            Plugin.tidy_at = time.time()
+            found = [c["path"] for c in clips]
+            asyncio.get_event_loop().run_in_executor(None, self._tidy_thumbnails, found)
         server = Plugin.clip_server
         return {"base": server.base if server and server.httpd else "", "clips": clips}
+
+    # ------------------------- thumbnail tidy-up ------------------------- #
+
+    def _tidy_thumbnails(self, found: list[str]):
+        """Delete cached thumbnails and mic tracks that are no longer needed. Runs after the
+        Clips page has listed every clip folder, so `found` is every clip that exists now.
+
+        A clip that exists loses only out-of-date versions (from before a trim, say) and frames
+        no longer chosen. Files of clips we can't see (deleted elsewhere, or on an SD card that
+        isn't in) go only after CACHE_UNUSED_DAYS unused; they're remade if the clip returns.
+        Chosen frames (thumbnails.json) are never touched here, and clips never are."""
+        try:
+            # Cache file names: <hash of the clip's path>-<hash of path+mtime+size><ext>.
+            live = {}
+            for path in found:
+                try:
+                    real = Path(os.path.realpath(path))
+                    live[hashlib.sha1(str(real).encode()).hexdigest()[:12]] = (real, cache_key(real))
+                except OSError:
+                    continue
+            now = time.time()
+            removed = 0
+            for kind in ("thumbs", "audio"):
+                for f in cache_dir(kind).iterdir():
+                    try:
+                        name = f.name
+                        age = now - f.stat().st_mtime  # last used: cache hits touch the file
+                        if ".part" in name and age < 86400:
+                            continue  # being made right now
+                        tag, _, rest = name.partition("-")
+                        if tag in live:
+                            real, key = live[tag]
+                            stale = not rest.startswith(key)
+                            if not stale and kind == "thumbs" and ".t" in rest:
+                                t = self._thumb_time(real)
+                                stale = t is None or not rest.endswith(f".t{t:.2f}.jpg")
+                            if not stale:
+                                continue
+                        elif age < CACHE_UNUSED_DAYS * 86400:
+                            continue
+                        f.unlink()
+                        removed += 1
+                    except OSError:
+                        continue
+            if removed:
+                logger.info(f"cache tidy-up: {removed} unused thumbnail / audio files removed")
+        except Exception:
+            logger.exception("cache tidy-up")
 
     async def probe_clips(self, paths: list):
         """Length and audio tracks for clips the list didn't know yet: {path: info}."""

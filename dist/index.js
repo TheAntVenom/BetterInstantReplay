@@ -88,6 +88,15 @@ async function refreshState() {
   return state;
 }
 
+// Plays one of Steam's own UI sounds (files in steamui/sounds), through Steam's audio store
+// so it follows Steam's UI sound volume. Quietly does nothing if it isn't there.
+function steamSound(name) {
+  try {
+    const audio = window.SteamUIStore && window.SteamUIStore.GamepadUIAudio;
+    if (audio && audio.PlayAudioURL) audio.PlayAudioURL(`/sounds/${name}.wav`);
+  } catch (e) { /* no sound */ }
+}
+
 function S(key, fallback) {
   return state && state.settings && key in state.settings ? state.settings[key] : fallback;
 }
@@ -418,7 +427,7 @@ function Content() {
     DFL.Toggle
       ? row(h(Focusable, {
           className: "bir-bufrow",
-          onActivate: () => { if (!busy) set({ enabled: !st.enabled }); },
+          onActivate: () => { if (busy) return; steamSound(st.enabled ? "deck_ui_switch_toggle_off" : "deck_ui_switch_toggle_on"); set({ enabled: !st.enabled }); },
           onOKActionDescription: st.enabled ? "Turn off" : "Turn on",
         },
           h("style", null, `.bir-bufrow { display: flex; align-items: center; gap: 12px; padding: 10px 0 12px; border-bottom: 1px solid rgba(255, 255, 255, .1); }
@@ -987,6 +996,8 @@ function SvgIcon({ d }) {
 const ICON_FULL = "M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z";
 const ICON_PLAY = "M8 5v14l11-7z";
 const ICON_PAUSE = "M8 5h3v14H8zm5 0h3v14h-3z"; // slim bars, close together
+const ICON_LOOP = "M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z";
+let loopPref = false; // the Loop button's last state, kept while the plugin runs
 const ICON_SPEAKER = "M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02z";
 const ICON_UNFULL = "M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z";
 
@@ -1119,6 +1130,9 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
   const [time, setTime] = useState(0);
   const [dur, setDur] = useState(clip.duration || 0);
   const [mode, setMode] = useState("game"); // "game" | "mic" | "both"
+  const [looping, setLooping] = useState(loopPref);
+  const loopRef = useRef(looping);
+  loopRef.current = looping;
   const [err, setErr] = useState("");
   // Trim mode: null, or { keys: keyframe times, start, end }. The start is always a keyframe.
   const [trim, setTrim] = useState(null);
@@ -1224,7 +1238,9 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
       if (!v) return;
       setTime(v.currentTime);
       const t = trimRef.current;
-      if (playSel.current && t && v.currentTime >= t.end) {
+      if (playSel.current && t && v.currentTime >= t.end && loopRef.current) {
+        v.currentTime = t.start; // Loop on: the selection plays again
+      } else if (playSel.current && t && v.currentTime >= t.end) {
         playSel.current = false;
         v.pause();
         v.currentTime = t.end;
@@ -1594,6 +1610,7 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
       className: "bir-video",
       src: `${base}/clip?${q(clip)}`,
       autoPlay: true,
+      loop: looping,
       preload: "auto",
       onPlay: () => setPaused(false),
       onPause: () => { if (!seekResume.current) setPaused(true); },
@@ -1661,11 +1678,14 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
       // line, buttons first from the left, instead of squeezing the labels.
       h(Focusable, { className: "bir-row", "flow-children": "horizontal" },
       h("div", { className: "bir-side", ref: leftEl },
-      pbtn({ onClick: () => { playSel.current = false; toggle(); }, autoFocus: true, style: { width: "80px", padding: "6px 8px" } },
-        h("span", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "3px", height: "22px" } },
-          h("svg", { viewBox: "0 0 24 24", width: "16", height: "16", fill: "currentColor", style: { flex: "none" } },
-            h("path", { d: paused ? ICON_PLAY : ICON_PAUSE })),
-          paused ? "Play" : "Pause")),
+      pbtn({ onClick: () => { playSel.current = false; toggle(); }, autoFocus: true, style: { width: "44px", padding: "6px 0" } },
+        h(SvgIcon, { d: paused ? ICON_PLAY : ICON_PAUSE })),
+      // Loop: the same button background either way; the icon is blue when on, grey when off
+      // (like the favorite star's gold / grey).
+      pbtn({
+        onClick: () => { loopPref = !looping; setLooping(!looping); },
+        style: { width: "44px", padding: "6px 0", color: looping ? "#1a9fff" : "#8b929a" },
+      }, h(SvgIcon, { d: ICON_LOOP })),
       trim && pbtn(skipProps(-15), "« 15s"),
       pbtn(skipProps(-5), "« 5s"),
       pbtn(skipProps(5), "5s »"),
@@ -1882,7 +1902,19 @@ function ClipsPage() {
         view === "bin"
           ? `${binned.length} in Recycle Bin${binned.length ? ` (${sizeText(binSize)})` : ""}`
           : `${kept.length} saved · ${nFavs} ★${kept.length ? ` (${sizeText(keptSize)})` : ""}`),
-      h(Focusable, { style: { marginLeft: "auto", display: "flex", gap: "6px" }, "flow-children": "horizontal" },
+      // Steam scrolls just far enough to show the focused button, which leaves the page a
+      // little short of the top: reaching the header buttons scrolls all the way up.
+      h(Focusable, {
+        style: { marginLeft: "auto", display: "flex", gap: "6px" },
+        "flow-children": "horizontal",
+        onFocus: (e) => {
+          const pg = e.currentTarget && e.currentTarget.closest && e.currentTarget.closest(".bir-page");
+          if (!pg) return;
+          // After Steam's own scroll (it runs on the same focus change and would stop ours
+          // partway when coming up from far down the list).
+          setTimeout(() => { if (pg.scrollTop > 0) pg.scrollTo({ top: 0, behavior: "smooth" }); }, 80);
+        },
+      },
         btn({ onClick: load }, "⟳ Refresh"),
         view === "bin" && btn({ onClick: emptyBin, disabled: !binned.length, style: { flex: "none" } }, "Delete all"),
         btn({ onClick: () => setView(nextView[view]), style: { flex: "none", width: "200px" } }, viewLabel[view]),
