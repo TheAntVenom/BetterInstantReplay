@@ -1110,11 +1110,23 @@ footer {{ margin-top: 20px; color: #5d6670; font-size: 12px; text-align: center;
 <body><main>
 <h1>{name}</h1>
 <p>{size}</p>
-<video src="clip.mp4" controls playsinline preload="metadata"></video>
-<a class="dl" href="download/{quoted}" download="{name}">Download</a>
+<video src="/{token}/clip.mp4" controls playsinline preload="metadata"></video>
+<a class="dl" href="/{token}/download/{quoted}" download="{name}">Download</a>
 <footer>Shared from a Steam Deck with Better Instant Replay. The link stops working when sharing ends.</footer>
 </main></body></html>
 """
+
+
+# The share link's code: short, so the link is easy to read off the screen and type, but still
+# random, so finding the port alone (a network scan) isn't enough. 7 characters of lowercase
+# letters and digits, minus the look-alikes l, o, 0 and 1: 32^7, about 34 billion codes, for a
+# link that only works on the Deck's own network while the Share pop-up is open.
+SHARE_CODE_LETTERS = "abcdefghijkmnpqrstuvwxyz23456789"
+SHARE_CODE_LEN = 7
+
+
+def share_code() -> str:
+    return "".join(secrets.choice(SHARE_CODE_LETTERS) for _ in range(SHARE_CODE_LEN))
 
 
 class ShareServer:
@@ -1128,7 +1140,7 @@ class ShareServer:
         self.clip = clip
         self.ip = ip
         self.size = clip.stat().st_size
-        self.token = secrets.token_urlsafe(16)
+        self.token = share_code()
         self.lock = threading.Lock()
         self.last = time.time()  # last request or chunk sent
         self.seen = time.time()  # last time the Share pop-up asked for the status
@@ -1143,7 +1155,7 @@ class ShareServer:
 
     @property
     def url(self) -> str:
-        return f"http://{self.ip}:{self.port}/{self.token}/"
+        return f"http://{self.ip}:{self.port}/{self.token}"  # no trailing slash: less to type
 
     def start(self):
         share = self
@@ -1215,7 +1227,8 @@ class ShareServer:
             return req.send_error(404)
         path = urllib.parse.urlsplit(req.path).path
         parts = path.split("/")
-        if len(parts) < 3 or parts[0] != "" or not secrets.compare_digest(parts[1], self.token):
+        # "/<code>" and "/<code>/" both open the page (its links are absolute, so either works).
+        if len(parts) < 2 or parts[0] != "" or not secrets.compare_digest(parts[1], self.token):
             return req.send_error(404)
         rest = "/".join(parts[2:])
         with self.lock:
@@ -1225,6 +1238,7 @@ class ShareServer:
                 self.opened = True
             mb = self.size / 1024 ** 2
             body = SHARE_PAGE.format(
+                token=self.token,
                 name=html.escape(self.clip.name),
                 quoted=urllib.parse.quote(self.clip.name),
                 size=html.escape(f"{mb / 1024:.1f} GB" if mb >= 1024 else f"{max(1, round(mb))} MB"),
@@ -2408,6 +2422,20 @@ class Plugin:
 
     # ----------------------------- frontend API ------------------------- #
 
+    def _buffer_bytes(self) -> int:
+        """Space the buffer takes right now (RAM, or the SSD for long buffers): every file in
+        its folder, earlier parts from before a sleep included."""
+        total = 0
+        if not Plugin.buffer_dir:
+            return 0
+        for dirpath, _, files in os.walk(Plugin.buffer_dir):
+            for name in files:
+                try:
+                    total += os.stat(os.path.join(dirpath, name)).st_size
+                except OSError:
+                    pass
+        return total
+
     def _buffered_seconds(self) -> float:
         timed = self._all_timed() if Plugin.status == "running" else []
         return (timed[-1][1] - timed[0][0]) if timed else 0  # recorded time, sleeps left out
@@ -2538,6 +2566,7 @@ class Plugin:
             "error": Plugin.error,
             "engine": getattr(Plugin, "engine_desc", ""),
             "buffered_seconds": round(buffered),
+            "buffer_bytes": self._buffer_bytes(),
             "screen_changed": Plugin.screen_changed,
             "buffer_stalled": Plugin.empty_since is not None and time.time() - Plugin.empty_since >= STALL_HINT_SECONDS,
             "buffer_location": "RAM" if Plugin.buffer_dir and str(Plugin.buffer_dir).startswith("/dev/shm") else "disk",

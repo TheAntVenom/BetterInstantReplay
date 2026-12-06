@@ -386,10 +386,14 @@ function usePluginState() {
   }, []);
   const set = async (patch) => {
     if (mounted.current) setBusy(true);
+    // Show the new value at once; saving can take a second (a buffer change restarts
+    // recording), and the page shouldn't lag behind the choice meanwhile.
+    if (state && state.settings) setState({ ...state, settings: { ...state.settings, ...patch } });
     try {
       setState(await call("set_settings", patch));
     } catch (e) {
       toast("Setting not saved", String(e));
+      refreshState(); // back to what's really saved
     }
     if (mounted.current) setBusy(false);
   };
@@ -524,7 +528,14 @@ function RecordingSettings({ s, set }) {
     }),
     h(DropdownItem, {
       label: "Longest replay",
-      description: st.buffer_minutes > 10 ? "Buffer on internal SSD" : "Buffer in RAM",
+      // Over 10 minutes the buffer is written to the SSD nonstop: say so, in red.
+      // With how much space it takes right now, when recording.
+      description: st.buffer_minutes > 10
+        ? h("span", null,
+            h("span", { style: { color: "#ff6b6b" } }, "Buffer on internal SSD"),
+            s.buffer_bytes > 0 ? ` (currently ${sizeText(s.buffer_bytes)})` : "",
+            " · not recommended: recording to it nonstop wears out the SSD")
+        : `Buffer in RAM${s.buffer_bytes > 0 ? ` (currently ${sizeText(s.buffer_bytes)})` : ""}`,
       rgOptions: BUFFER_OPTIONS.map((v) => ({ data: v, label: `${v} min` })),
       selectedOption: st.buffer_minutes,
       onChange: (o) => set({ buffer_minutes: o.data }),
@@ -1888,8 +1899,8 @@ function ClipsPage() {
         h("img", { className: "bir-thumb", loading: "lazy", src: `${data.base}/thumb?${q(c)}&v=${c.thumb == null ? "d" : c.thumb}` }),
         h("div", { className: "bir-name" }, c.favorite && h("span", { className: "bir-star" }, "★ "), c.name),
         h("div", { className: "bir-meta" },
-          [c.duration == null ? "…" : clock(c.duration), new Date(c.mtime * 1000).toLocaleString(), c.location,
-            c.audio_tracks > 1 ? "mic track" : ""].filter(Boolean).join(" · ")),
+          [c.duration == null ? "…" : clock(c.duration), new Date(c.mtime * 1000).toLocaleString(), c.location]
+            .filter(Boolean).join(" · ")),
       )),
     );
   }
@@ -1917,7 +1928,7 @@ function ClipsPage() {
       },
         btn({ onClick: load }, "⟳ Refresh"),
         view === "bin" && btn({ onClick: emptyBin, disabled: !binned.length, style: { flex: "none" } }, "Delete all"),
-        btn({ onClick: () => setView(nextView[view]), style: { flex: "none", width: "200px" } }, viewLabel[view]),
+        btn({ onClick: () => setView(nextView[view]), style: { flex: "none", width: "176px" } }, viewLabel[view]),
       ),
     ),
     body,
