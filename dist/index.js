@@ -409,14 +409,38 @@ function Content() {
   const wide = (label, onClick) => row(h(Focusable, { style: { display: "flex", width: "100%", marginTop: "6px" } },
     h(DialogButton, { style: plain, onClick }, label)));
 
-  return h(PanelSection, { title: "Replay buffer" },
-    row(h(ToggleField, {
-      label: "Replay buffer",
-      description: statusText,
-      checked: !!st.enabled,
-      disabled: busy,
-      onChange: (v) => set({ enabled: v }),
-    })),
+  // No section title: it only repeated the switch's name. The small caps label sits on the
+  // quick-save row instead, which needs explaining more.
+  return h(PanelSection, null,
+    // Our own row instead of Steam's ToggleField, which lines the switch up with the label's
+    // first line: here it's centered on both lines. A (or a tap) anywhere on the row flips it.
+    // Falls back to Steam's ToggleField if this Steam build has no stand-alone Toggle.
+    DFL.Toggle
+      ? row(h(Focusable, {
+          className: "bir-bufrow",
+          onActivate: () => { if (!busy) set({ enabled: !st.enabled }); },
+          onOKActionDescription: st.enabled ? "Turn off" : "Turn on",
+        },
+          h("style", null, `.bir-bufrow { display: flex; align-items: center; gap: 12px; padding: 10px 0 12px; border-bottom: 1px solid rgba(255, 255, 255, .1); }
+.bir-buftog { flex: none; display: flex; align-items: center; position: relative; }
+.bir-buftog::after { content: ""; position: absolute; top: -5px; bottom: -4.67px; left: -5px; right: -1px; border: 2px solid transparent; border-radius: 18px; pointer-events: none; transition: border-color .1s; }
+.bir-bufrow.gpfocus .bir-buftog::after, .bir-bufrow:focus-within .bir-buftog::after { border-color: #fff; }`),
+          h("div", { style: { flex: 1, minWidth: 0 } },
+            h("div", { style: { fontSize: "16px", lineHeight: "20px" } }, "Replay buffer"),
+            h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } }, statusText)),
+          // Focus shows as a ring around the switch, not a highlight on the whole row. Steam's
+          // switch box is about 4px wider on the right than the switch you see, so the ring's right
+          // inset is smaller. The bottom is tuned for the default UI scale (1 CSS px = 1.5 screen px
+          // there), from Deck screenshots.
+          h("div", { className: "bir-buftog" },
+            h(DFL.Toggle, { value: !!st.enabled, disabled: busy, navigable: false, onChange: (v) => set({ enabled: v }) }))))
+      : row(h(ToggleField, {
+          label: "Replay buffer",
+          description: statusText,
+          checked: !!st.enabled,
+          disabled: busy,
+          onChange: (v) => set({ enabled: v }),
+        })),
     s.status === "error" && wide("Try again", async () => { setBusy(true); setState(await call("retry")); setBusy(false); }),
     // The shortcut only needs explaining when it isn't working.
     !s.buttons_ok && row(h(Field, {
@@ -424,6 +448,10 @@ function Content() {
       description: s.buttons,
       focusable: false,
     })),
+    row(h("div", {
+      className: staticClasses.PanelSectionTitle,
+      style: { padding: 0, margin: "12px 0 0", fontSize: "12px", fontWeight: "bold", letterSpacing: "1px", textTransform: "uppercase", color: "#8b929a" },
+    }, "Quick save")),
     row(h(QuickSave, { s })),
     row(h(Focusable, { style: { display: "flex", gap: "6px", width: "100%", marginTop: "6px" }, "flow-children": "horizontal" },
       h(DialogButton, { style: plain, onClick: () => navigate(CLIPS_ROUTE) }, "View clips"),
@@ -973,7 +1001,7 @@ function ShareIcon() {
       h("circle", { cx: "17.5", cy: "19", r: "3" })));
 }
 
-// ---- Share: a QR code the phone scans to download the clip over WiFi ----
+// ---- Share: a QR code (or link) another device opens to download the clip over WiFi ----
 
 function QrCode({ rows, size }) {
   const n = rows.length + 8; // 4-module quiet zone on each side
@@ -1000,8 +1028,8 @@ function ShareBody({ info }) {
   }, []);
   const closed = st.state === "closed";
   const line = {
-    waiting: "Scan with your phone's camera. Keep this open until the download finishes.",
-    opened: "Opened on your phone. Tap Download there.",
+    waiting: "Scan the QR code, or type the link into a browser. Keep this open until the download finishes.",
+    opened: "Link opened. Tap Download there.",
     downloading: `Downloading… ${Math.round((st.progress || 0) * 100)}%`,
     done: "Sent. You can close this.",
     closed: `Sharing stopped${st.reason ? `: ${st.reason}` : ""}. Press Share again for a new code.`,
@@ -1015,7 +1043,7 @@ function ShareBody({ info }) {
       h("div", { style: { color: st.state === "done" ? "#59bf40" : "#dcdedf" } }, line),
       h("div", { style: { ...small, wordBreak: "break-all" } }, info.url),
       h("div", { style: small },
-        "Your phone needs to be on the same WiFi as your Deck. Some networks, like public, school or guest WiFi, don't let devices reach each other.")));
+        "The other device needs to be on the same WiFi as your Deck. Some networks, like public, school or guest WiFi, don't let devices reach each other.")));
 }
 
 async function shareClip(clip) {
@@ -1034,7 +1062,7 @@ async function shareClip(clip) {
   }
   const stop = () => call("stop_share").catch(() => {});
   showModal(h(ConfirmModal, {
-    strTitle: "Share to your phone",
+    strTitle: "Share over WiFi",
     bAlertDialog: true,
     strOKButtonText: "Stop sharing",
     onOK: stop,
@@ -1864,9 +1892,11 @@ function ClipsPage() {
   );
 }
 
-// Decky's title style is large for a three-word name: keep its look, 30% smaller
-// than whatever size Decky's stylesheet gives it.
-const TITLE_SCALE = 0.7;
+// Decky's header row already has Steam's title style (staticClasses.Title); our title just
+// inherits it, like Decky's own default title (a plain div with flex 0.9). Adding the Title
+// class again here blurred the back arrow. The inherited size is large for a three-word
+// name, so it's scaled down a little, in whole pixels.
+const TITLE_SCALE = 0.78;
 
 function TitleView() {
   const ref = useRef(null);
@@ -1874,9 +1904,16 @@ function TitleView() {
     const el = ref.current;
     if (!el) return;
     const px = parseFloat(window.getComputedStyle(el).fontSize);
-    if (px > 0) el.style.fontSize = `${Math.round(px * TITLE_SCALE * 10) / 10}px`;
+    if (!(px > 0)) return;
+    const size = Math.round(px * TITLE_SCALE);
+    el.style.fontSize = `${size}px`;
+    el.style.lineHeight = `${Math.round(size * 1.25)}px`; // whole-pixel height for the header row
   }, []);
-  return h("div", { ref, className: staticClasses.Title, style: { whiteSpace: "nowrap" } }, PLUGIN_NAME);
+  return h("div", {
+    ref,
+    // May shrink (with "…") rather than squeeze the back button if the panel is narrow.
+    style: { flex: 0.9, whiteSpace: "nowrap", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" },
+  }, PLUGIN_NAME);
 }
 
 function Icon() {
