@@ -92,11 +92,18 @@ function S(key, fallback) {
   return state && state.settings && key in state.settings ? state.settings[key] : fallback;
 }
 
+// Steam keeps every toast in its Notifications tab. Decky's toast() returns a handle whose
+// dismiss() takes the entry out of the tab again, so only the newest of ours stays there.
+let lastToast = null;
 function toast(title, body, duration) {
   try {
+    if (lastToast && typeof lastToast.dismiss === "function") lastToast.dismiss();
+  } catch (e) { /* already gone */ }
+  try {
     // Says whose toast it is: it can pop up over any game.
-    api.toaster.toast({ title: `Instant Replay - ${title}`, body, duration: duration || 3500 });
+    lastToast = api.toaster.toast({ title: `Instant Replay - ${title}`, body, duration: duration || 3500 });
   } catch (e) {
+    lastToast = null;
     console.error("[BIR] toast failed", e);
   }
 }
