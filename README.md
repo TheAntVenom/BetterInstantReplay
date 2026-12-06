@@ -66,6 +66,12 @@ Or install from a file: download `better-instant-replay.zip` from the
 [latest release](../../releases/latest), copy it to your Deck, then use
 **Install Plugin from ZIP File** and pick the zip.
 
+**Updating:** Decky can't see updates for plugins installed this way, so the
+plugin checks for itself. **Settings › Update** shows your version and the
+newest one, and the panel tells you when an update is out. **Copy link** copies
+the link above, ready to paste into **Install Plugin from URL**. Your clips and
+settings are kept. The plugin never downloads or installs an update by itself.
+
 The first time it runs, the plugin downloads two missing GStreamer packages
 from SteamOS's own repositories so it can use the best capture method. Nothing
 is installed system-wide, and no password or root access is needed.
@@ -88,7 +94,8 @@ and **Settings**.
 The view button at the top switches between **All clips**, **★ Favorites** and
 the **Recycle Bin**. In the player you can skip around, switch between game,
 mic or both audio tracks, and **✂ Trim** or **✎ Edit** (rename and choose a
-thumbnail) the clip.
+thumbnail) the clip. **X** recycles it. Press down past the buttons to see the
+clip's file info (A copies it).
 
 **Sharing:** press the **share** button in the player. A QR code appears; scan
 it with your phone's camera and tap **Download** on the page that opens. The
@@ -111,6 +118,7 @@ other.
 | Game audio | On / off | On |
 | Microphone | Off, or any connected mic | Off |
 | Tick sound | On / off | On |
+| Check once a day (for updates) | On / off | On |
 
 Buffers of 10 minutes or less are kept in RAM. Longer ones are kept on the
 internal drive instead.
@@ -179,6 +187,11 @@ Download link, and the file with Range support. It closes when the pop-up
 closes (or stops checking in for 30 s), when the Deck sleeps, or when the plugin
 unloads; closing also ends a download in progress. The QR code comes from a
 small encoder in `main.py` (byte mode, error correction level M, versions 1-6).
+
+**Updates:** the plugin reads where GitHub's `releases/latest` page redirects to
+(`…/releases/tag/vX.Y.Z`) with one `curl` request: about once a day, and when you
+press **Check now** (at most once a minute). That's GitHub's normal website, not its
+API, so there's no API rate limit. Nothing is downloaded.
 
 **Frontend:** `dist/index.js` is a hand-written ES module with no build step.
 It times the hold, plays the tick, shows toasts, and calls `save_clip`.
