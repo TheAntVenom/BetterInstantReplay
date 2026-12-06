@@ -8,6 +8,9 @@
 ![Decky Loader](https://img.shields.io/badge/Decky%20Loader-plugin-6c47ff?style=flat-square)
 ![License](https://img.shields.io/badge/license-BSD--3--Clause-4c1?style=flat-square)
 
+<br><br>
+<img src="docs/panel.png" width="340" alt="The Better Instant Replay panel: the Replay buffer switch, a quick-save length with minus and plus buttons, and View clips and Settings buttons">
+
 </div>
 
 Better Instant Replay keeps the last few minutes of your game in memory, so you
