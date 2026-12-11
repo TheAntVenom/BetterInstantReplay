@@ -10,6 +10,7 @@ Based on decky-recorder by marissa999 / safijari (BSD-3-Clause).
 """
 
 import asyncio
+import base64
 import hashlib
 import html
 import http.server
@@ -23,6 +24,7 @@ import shutil
 import socket
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -55,19 +57,45 @@ AUDIO_LEAD = 0.5
 # On a still screen gamescope sends a frame only every few seconds; the screen grab re-sends
 # the last picture this often instead, so the buffer keeps regular frames and keyframes.
 KEEPALIVE_MS = 100
-RAM_BUFFER_MAX_MINUTES = 10
+# The buffer goes in RAM when it's expected to take the user's "Largest RAM buffer"
+# (ram_max_gb) or less, whatever its length; bigger ones go on the SSD.
+RAM_MAX_OPTIONS = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0)  # GB
+AUDIO_KBPS = 160  # per audio track (game, mic)
+
+# Video quality: a level's bitrate at the Deck's own screen (1280x800). Bigger captures
+# (docked to a TV or monitor) get more, scaled by pixel count to the power 0.75 (each extra
+# pixel needs fewer bits: neighbouring pixels are more alike), up to 4K. The setting keeps
+# the 1280x800 bitrate (video_bitrate_kbps), so older settings carry over.
+QUALITY_LEVELS = {3000: "Low", 5000: "Medium", 8000: "High", 12000: "Very high", 16000: "Maximum"}
+BASE_PIXELS = 1280 * 800
+MAX_PIXELS = 3840 * 2160
 MAX_START_FAILURES = 6
+# Memory safe mode. The RAM buffer shares the Deck's 16 GB with the game (and the GPU), and
+# its size changes with the picture: busy scenes take more bytes per second than menus. When
+# the Deck's available memory drops under MEM_LOW_BYTES, the buffer gives back MEM_TRIM of
+# itself (oldest footage first) and then never grows past that size until the user clears it
+# in the panel (or the buffer starts afresh). It keeps recording; busy scenes just make the
+# replay shorter. MEM_FLOOR_SECONDS of footage (at the bitrate setting) is always allowed.
+MEM_LOW_BYTES = 512 * 1024 * 1024
+MEM_TRIM = 0.10
+MEM_FLOOR_SECONDS = 60
+# Buffer on the internal SSD (over 10 minutes): warn when the drive can't hold the whole
+# buffer at the bitrate setting, plus this margin (audio, container, bitrate overshoot).
+DISK_MARGIN = 1.25
 
 DEFAULTS = {
     "enabled": True,
-    "combo": "steam_r2",  # Steam + R1 is also Steam's screenshot chord
+    "combo": [13, 0],  # any two buttons (bit numbers, BUTTON_NAMES); Steam + R2 by default
+    "combo_notice": "",  # shown once as a toast (e.g. a combo that's no longer allowed was replaced)
     "seconds_per_tick": 60,
     "tick_ms": 1000,  # how long each tick of the hold takes
     "buffer_minutes": 10,
+    "buffer_on_ssd": False,  # always buffer on the internal SSD, never in RAM
+    "ram_max_gb": 1.5,  # largest buffer estimate kept in RAM (RAM_MAX_OPTIONS)
     "save_dir": "",  # "" = internal default folder
     "tick_sound": True,
     "hold_toasts": True,
-    "video_bitrate_kbps": 12000,
+    "video_bitrate_kbps": 8000,  # High
     "record_audio": True,
     "record_mic": False,
     "mic_source": "",  # "" = default microphone, otherwise a PulseAudio/PipeWire source name
@@ -76,12 +104,38 @@ DEFAULTS = {
 }
 
 # Settings that need the capture pipeline restarted when they change.
-RESTART_KEYS = {"enabled", "buffer_minutes", "video_bitrate_kbps", "record_audio", "record_mic", "mic_source"}
+RESTART_KEYS = {"enabled", "buffer_minutes", "buffer_on_ssd", "ram_max_gb", "video_bitrate_kbps", "record_audio", "record_mic", "mic_source"}
 
 
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
+
+def scaled_kbps(base_kbps: int, w: int, h: int) -> int:
+    """A quality level's video bitrate for a w x h capture (see QUALITY_LEVELS), to the
+    nearest Mbps. Never less than at 1280x800, never more than at 4K."""
+    px = min(max(w * h, BASE_PIXELS), MAX_PIXELS)
+    return int(round(base_kbps * (px / BASE_PIXELS) ** 0.75 / 1000)) * 1000
+
+
+def ram_max_gb(v) -> float:
+    """The RAM_MAX_OPTIONS entry nearest a stored value (default 1.5 GB)."""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        v = DEFAULTS["ram_max_gb"]
+    return min(RAM_MAX_OPTIONS, key=lambda o: (abs(o - v), -o))
+
+
+def quality_level(kbps) -> int:
+    """The QUALITY_LEVELS entry nearest a stored bitrate (0.6.6 offered 4 to 16 Mbps); halfway
+    between two, the higher."""
+    try:
+        kbps = int(kbps)
+    except (TypeError, ValueError):
+        kbps = DEFAULTS["video_bitrate_kbps"]
+    return min(QUALITY_LEVELS, key=lambda k: (abs(k - kbps), -k))
+
 
 def deck_home() -> str:
     return getattr(decky, "DECKY_USER_HOME", None) or "/home/deck"
@@ -165,13 +219,24 @@ def installed_version() -> str:
         return str(getattr(decky, "DECKY_PLUGIN_VERSION", "") or "?")
 
 
+VERSION_PARTS = 6  # parts compared: 1.2.3.4.5.6
+
+
 def version_key(v: str) -> tuple:
-    """Orders versions: 0.6.3-b2 < 0.6.3 < 0.6.10. Unreadable ones sort lowest."""
-    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)(?:-b(?:eta)?(\d+))?", (v or "").strip())
+    """Orders versions: 0.6.7-b2 < 0.6.7-c1 < 0.6.7 < 0.6.7.1 < 0.6.10. A test build is
+    -<letter><number> (a: alpha, b: beta, c and on: other lines of test builds), ordered by
+    letter, then number, and before its release. Any number of parts (from 0.6.7 on; older
+    versions read only three, so 0.6.6 sees 0.6.6.1 as itself). Missing parts count as 0, so
+    0.6.6 and 0.6.6.0 are equal. Unreadable ones sort lowest."""
+    m = re.match(r"v?(\d+(?:\.\d+)+)(?:-(?:(beta)|([a-z]))(\d+))?", (v or "").strip().lower())
     if not m:
         return (-1,)
-    beta = int(m.group(4)) if m.group(4) else math.inf  # a release beats its betas
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), beta)
+    nums = [int(x) for x in m.group(1).split(".")][:VERSION_PARTS]
+    nums += [0] * (VERSION_PARTS - len(nums))
+    if m.group(4) is None:
+        return (*nums, 1, 0, 0)  # a release beats its test builds
+    letter = "b" if m.group(2) else m.group(3)
+    return (*nums, 0, ord(letter), int(m.group(4)))
 
 
 def tag_from_redirect(url: str) -> str:
@@ -550,14 +615,64 @@ async def download_components(progress) -> tuple[bool, str]:
 DECK_VENDOR = 0x28DE
 DECK_PRODUCTS = {0x1205}  # Steam Deck (LCD and OLED) built-in controller
 
-COMBOS = {
-    "steam_r2": (13, 0),
-    "steam_r1": (13, 2),
-    "steam_l1": (13, 3),
-    "steam_start": (13, 14),
-    "l5_r5": (15, 16),
-    "l4_r4": (41, 42),
+# The buttons a combo can use, by bit (stick and trackpad touches left out: resting a thumb
+# would count as a press).
+BUTTON_NAMES = {
+    0: "R2", 1: "L2", 2: "R1", 3: "L1", 4: "Y", 5: "B", 6: "X", 7: "A",
+    8: "D-pad up", 9: "D-pad right", 10: "D-pad left", 11: "D-pad down",
+    12: "View (⧉)", 13: "Steam", 14: "Start (☰)", 15: "L5", 16: "R5",
+    17: "Left trackpad click", 18: "Right trackpad click", 22: "L3", 26: "R3",
+    41: "L4", 42: "R4", 50: "Quick Access",
 }
+STEAM_BIT = 13
+BACK_BITS = {15, 16, 41, 42}
+DEFAULT_COMBO = [13, 0]
+# 0.6.6 stored a combo by name.
+OLD_COMBOS = {"steam_r2": [13, 0], "steam_r1": [13, 2], "steam_l1": [13, 3], "steam_start": [13, 14],
+              "l5_r5": [15, 16], "l4_r4": [41, 42]}
+# Steam chords a combo can't use, and ones it may use with a note (Steam does them too).
+STEAM_CHORD_BLOCKED = {14: "opens a Steam menu", 5: "force-quits the game when held", 6: "opens the on-screen keyboard"}
+STEAM_CHORD_ALSO = {2: "also takes a screenshot", 3: "also zooms in (the magnifier) while you hold it",
+                    9: "also presses Enter", 11: "also presses Tab", 10: "also presses Esc"}
+
+
+def combo_order(bits) -> list[int]:
+    """Steam first, then by bit."""
+    return sorted(set(bits), key=lambda b: (b != STEAM_BIT, b))
+
+
+def combo_name(bits) -> str:
+    return " + ".join(BUTTON_NAMES.get(b, f"button {b}") for b in combo_order(bits))
+
+
+def combo_check(bits) -> tuple[str | None, str | None]:
+    """(why the combo can't be used, or None; a note about it, or None)."""
+    bits = combo_order(bits)
+    if len(bits) != 2:
+        return "Use exactly two buttons, held at the same time.", None
+    if any(b not in BUTTON_NAMES for b in bits):
+        return "That button can't be used.", None
+    if 50 in bits:
+        return "Quick Access opens Steam's menu, so it can't be part of the combo.", None
+    if bits[0] == STEAM_BIT:
+        other = bits[1]
+        if other in STEAM_CHORD_BLOCKED:
+            return f"{combo_name(bits)} {STEAM_CHORD_BLOCKED[other]}, so it can't be used.", None
+        return None, (f"Steam {STEAM_CHORD_ALSO[other]}." if other in STEAM_CHORD_ALSO else None)
+    if set(bits) <= BACK_BITS:
+        return None, None
+    return None, "The game sees these presses too."
+
+
+def combo_bits(v) -> list[int]:
+    """The stored combo as bits: 0.6.6's names carried over; anything unusable gives the default."""
+    if isinstance(v, str):
+        v = OLD_COMBOS.get(v, DEFAULT_COMBO)
+    try:
+        bits = combo_order(int(b) for b in v)
+    except (TypeError, ValueError):
+        return list(DEFAULT_COMBO)
+    return bits if combo_check(bits)[0] is None else list(DEFAULT_COMBO)
 
 
 def find_deck_hidraw() -> list[str]:
@@ -1102,18 +1217,123 @@ body {{ margin: 0; background: #0e141b; color: #dcdedf; font: 16px/1.4 system-ui
 main {{ max-width: 720px; margin: 0 auto; padding: 20px; }}
 h1 {{ font-size: 18px; margin: 0 0 4px; word-break: break-word; }}
 p {{ margin: 0 0 16px; color: #8b929a; font-size: 14px; }}
-video {{ width: 100%; border-radius: 8px; background: #000; }}
+video, img {{ display: block; width: 100%; border-radius: 8px; background: #000; }}
+p.hint {{ margin: 12px 0 0; }}
 a.dl {{ display: block; margin-top: 16px; padding: 14px; border-radius: 8px; background: #1a9fff;
   color: #fff; text-align: center; font-weight: 600; text-decoration: none; }}
+a.dl.off {{ opacity: 0.4; pointer-events: none; }}
+#gone {{ display: none; margin-top: 16px; padding: 10px 12px; border-radius: 6px; background: #3a2a14; color: #f0c674; font-size: 14px; }}
 footer {{ margin-top: 20px; color: #5d6670; font-size: 12px; text-align: center; }}
 </style></head>
 <body><main>
 <h1>{name}</h1>
 <p>{size}</p>
-<video src="/{token}/clip.mp4" controls playsinline preload="metadata"></video>
-<a class="dl" href="/{token}/download/{quoted}" download="{name}">Download</a>
+{media}
+<a class="dl" id="dl" href="/{token}/download/{quoted}" download="{name}">Download</a>
+<p class="hint">{hint}</p>
+<div id="gone" data-lost="Can't reach the Deck. Sharing may have stopped, or the WiFi dropped. If sharing stopped, press Share on the Deck again for a new link." data-unstable="The connection to the Deck is unstable, so the download may fail. If it does, try again."></div>
 <footer>Shared from a Steam Deck with Better Instant Replay. The link stops working when sharing ends.</footer>
-</main></body></html>
+</main>
+<script src="/{token}/live.js"></script>
+</body></html>
+"""
+
+# The diagnostics report, shared the same way: one block per section, plus Copy all and a
+# text-file download. The copy script is a file of its own (the page's security policy
+# allows no inline script).
+REPORT_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Better Instant Replay diagnostics</title>
+<style>
+body {{ margin: 0; background: #0e141b; color: #dcdedf; font: 16px/1.4 system-ui, -apple-system, sans-serif; }}
+main {{ max-width: 900px; margin: 0 auto; padding: 20px; }}
+h1 {{ font-size: 18px; margin: 0 0 4px; }}
+p {{ margin: 0 0 16px; color: #8b929a; font-size: 14px; }}
+.bar {{ display: flex; gap: 10px; margin-bottom: 16px; }}
+.bar > * {{ flex: 1; padding: 12px; border: 0; border-radius: 8px; background: #1a9fff; color: #fff;
+  font: 600 16px system-ui, -apple-system, sans-serif; text-align: center; text-decoration: none; cursor: pointer; }}
+.bar > a {{ background: #3d4450; }}
+.bar > a.off {{ opacity: 0.4; pointer-events: none; }}
+#gone {{ display: none; margin-bottom: 16px; padding: 10px 12px; border-radius: 6px; background: #3a2a14; color: #f0c674; font-size: 14px; }}
+section {{ background: #1b1f26; border-radius: 6px; padding: 10px 12px; margin-bottom: 10px; }}
+h2 {{ font-size: 14px; margin: 0 0 6px; }}
+pre {{ margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.4; }}
+textarea {{ position: fixed; left: -9999px; top: 0; }}
+footer {{ margin-top: 20px; color: #5d6670; font-size: 12px; text-align: center; }}
+</style></head>
+<body><main>
+<h1>Better Instant Replay diagnostics</h1>
+<p>{when}</p>
+<div class="bar"><button id="copy" type="button">Copy all</button><a id="dl" href="/{token}/download/{file}" download="{file}">Download .txt</a></div>
+<div id="gone" data-lost="Can't reach the Deck. Sharing may have stopped, or the WiFi dropped. Copy all still works: the report is already on this page." data-unstable="The connection to the Deck is unstable, so the download may fail. Copy all always works."></div>
+{sections}
+<textarea id="all" readonly aria-hidden="true" tabindex="-1">{text}</textarea>
+<footer>Shared from a Steam Deck with Better Instant Replay. The link stops working when sharing ends.</footer>
+</main>
+<script src="/{token}/live.js"></script>
+<script src="/{token}/copy.js"></script>
+</body></html>
+"""
+
+# Both share pages: every few seconds, ask the Deck whether sharing is still on. Once it's
+# off, grey out the download and show the page's own "sharing has stopped" note.
+LIVE_SCRIPT = """(function () {
+  var dl = document.getElementById("dl"), gone = document.getElementById("gone");
+  var href = dl.getAttribute("href"), alive = href.split("/download/")[0] + "/alive";
+  var down = false;
+  // The Deck didn't answer: grey out the download. Sharing may have ended or the WiFi
+  // dropped; the page can't tell which, so it keeps asking and undoes this if it answers.
+  function lost() {
+    if (down) return;
+    down = true;
+    dl.classList.add("off");
+    dl.removeAttribute("href");
+    gone.textContent = gone.getAttribute("data-lost");
+    gone.style.display = "block";
+  }
+  function back() {
+    if (!down) return;
+    down = false;
+    dl.classList.remove("off");
+    dl.setAttribute("href", href);
+    gone.textContent = gone.getAttribute("data-unstable");  // stays up: it dropped once
+  }
+  function check() {
+    fetch(alive, { cache: "no-store" }).then(function (r) { if (r.ok) back(); else lost(); }, lost);
+  }
+  // Checked every 3 s and whenever the page comes back into view (a phone that was locked).
+  setInterval(check, 3000);
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) check(); });
+})();
+"""
+
+# Copy all: the clipboard API only works on https pages, and this page is plain http on the
+# home network, so fall back to selecting the hidden text and the browser's copy command.
+REPORT_SCRIPT = """(function () {
+  var btn = document.getElementById("copy"), all = document.getElementById("all");
+  function done(ok) {
+    btn.textContent = ok ? "Copied" : "Couldn't copy: select the text instead";
+    setTimeout(function () { btn.textContent = "Copy all"; }, 2500);
+  }
+  function fallback() {
+    try {
+      all.focus();
+      all.select();
+      all.setSelectionRange(0, all.value.length);
+      var ok = document.execCommand("copy");
+      all.blur();
+      done(ok);
+    } catch (e) { done(false); }
+  }
+  btn.addEventListener("click", function () {
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(all.value).then(function () { done(true); }, fallback);
+    } else {
+      fallback();
+    }
+  });
+})();
 """
 
 
@@ -1123,6 +1343,11 @@ footer {{ margin-top: 20px; color: #5d6670; font-size: 12px; text-align: center;
 # link that only works on the Deck's own network while the Share pop-up is open.
 SHARE_CODE_LETTERS = "abcdefghijkmnpqrstuvwxyz23456789"
 SHARE_CODE_LEN = 7
+
+
+def screenshot_dir() -> Path:
+    """Where the screenshot being shared is kept (only while it's shared, or until the next)."""
+    return Path(decky.DECKY_PLUGIN_RUNTIME_DIR) / "screenshots"
 
 
 def share_code() -> str:
@@ -1136,11 +1361,20 @@ class ShareServer:
     when it closes (or stops checking in, see SHARE_POPUP_GONE_SECONDS) or the Deck sleeps. Closing also ends a download that is
     still running."""
 
-    def __init__(self, clip: Path, ip: str):
-        self.clip = clip
+    def __init__(self, clip: Path | None, ip: str, report: str | None = None, image: bool = False):
+        self.clip = clip  # the clip, or with image=True a screenshot (PNG) taken from one
+        self.image = image
         self.ip = ip
-        self.size = clip.stat().st_size
+        # A report is the diagnostics text, shared as a page instead of a clip.
+        self.report = report.encode("utf-8") if report is not None else None
+        if self.report is not None:
+            self.name = time.strftime("diagnostics %Y-%m-%d %H-%M-%S.txt")
+            self.size = len(self.report)
+        else:
+            self.name = clip.name
+            self.size = clip.stat().st_size
         self.token = share_code()
+        self.created = time.time()
         self.lock = threading.Lock()
         self.last = time.time()  # last request or chunk sent
         self.seen = time.time()  # last time the Share pop-up asked for the status
@@ -1152,6 +1386,10 @@ class ShareServer:
         self.reason = ""  # why it closed
         self.httpd: http.server.ThreadingHTTPServer | None = None
         self.port = 0
+
+    @property
+    def media_name(self) -> str:
+        return "shot.png" if self.image else "clip.mp4"
 
     @property
     def url(self) -> str:
@@ -1184,7 +1422,7 @@ class ShareServer:
         self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever, name="share-server", daemon=True).start()
-        logger.info(f"Sharing {self.clip.name} on {self.ip}:{self.port}")
+        logger.info(f"Sharing {self.name} on {self.ip}:{self.port}")
 
     def stop(self, reason: str = "stopped"):
         with self.lock:
@@ -1192,7 +1430,7 @@ class ShareServer:
                 return
             self.closed, self.reason = True, reason
         httpd, self.httpd = self.httpd, None
-        logger.info(f"Share of {self.clip.name} closed ({reason})")
+        logger.info(f"Share of {self.name} closed ({reason})")
 
         def close():
             try:
@@ -1233,12 +1471,21 @@ class ShareServer:
         rest = "/".join(parts[2:])
         with self.lock:
             self.last = time.time()
+        if self.report is not None:
+            return self.handle_report(req, rest)
         if rest == "":
             with self.lock:
                 self.opened = True
             mb = self.size / 1024 ** 2
+            media = (f'<img src="/{self.token}/{self.media_name}" alt="">' if self.image else
+                     f'<video src="/{self.token}/{self.media_name}" controls playsinline preload="metadata"></video>')
+            hint = ("Press and hold the picture to save it to your photos, or tap Download." if self.image else
+                    "On an iPhone, Download puts the video in the Files app: open it there and tap "
+                    "Share, then Save Video, to add it to Photos.")
             body = SHARE_PAGE.format(
                 token=self.token,
+                media=media,
+                hint=html.escape(hint),
                 name=html.escape(self.clip.name),
                 quoted=urllib.parse.quote(self.clip.name),
                 size=html.escape(f"{mb / 1024:.1f} GB" if mb >= 1024 else f"{max(1, round(mb))} MB"),
@@ -1252,8 +1499,10 @@ class ShareServer:
             if req.command != "HEAD":
                 req.wfile.write(body)
             return
+        if self.handle_live(req, rest):
+            return
         download = rest.startswith("download/")
-        if rest != "clip.mp4" and not download:
+        if rest != self.media_name and not download:
             return req.send_error(404)
         headers = {}
         if download:
@@ -1271,11 +1520,72 @@ class ShareServer:
         with self.lock:
             self.transfers += 1
         try:
-            ClipServer.send_file(req, self.clip, "video/mp4", headers, on_chunk)
+            ClipServer.send_file(req, self.clip, "image/png" if self.image else "video/mp4", headers, on_chunk)
         finally:
             with self.lock:
                 self.transfers -= 1
                 self.last = time.time()
+
+    @staticmethod
+    def send_bytes(req, body: bytes, ctype: str, headers: dict | None = None):
+        req.send_response(200)
+        req.send_header("Content-Type", ctype)
+        req.send_header("Content-Length", str(len(body)))
+        req.send_header("Cache-Control", "no-store")
+        req.send_header("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'")
+        for k, v in (headers or {}).items():
+            req.send_header(k, v)
+        req.end_headers()
+        if req.command != "HEAD":
+            req.wfile.write(body)
+
+    def handle_live(self, req, rest: str) -> bool:
+        """The pages' check that sharing is still on (a tiny answer while it is; once sharing
+        stops the server is gone and the page greys out its download), and its script."""
+        if rest == "alive":
+            req.send_response(204)
+            req.send_header("Cache-Control", "no-store")
+            req.end_headers()
+            return True
+        if rest == "live.js":
+            self.send_bytes(req, LIVE_SCRIPT.encode("utf-8"), "text/javascript; charset=utf-8")
+            return True
+        return False
+
+    def handle_report(self, req, rest: str):
+        """The diagnostics page (one block per section), its copy script, and the text file."""
+        text = self.report.decode("utf-8")
+        if rest == "":
+            with self.lock:
+                self.opened = True
+            sections = []
+            for sec in text.strip().split("\n\n"):
+                title, _, body = sec.partition("\n")
+                pre = f"<pre>{html.escape(body)}</pre>" if body else ""
+                sections.append(f"<section><h2>{html.escape(title)}</h2>{pre}</section>")
+            page = REPORT_PAGE.format(
+                token=self.token,
+                file=urllib.parse.quote(self.name),
+                when=html.escape(self._when()),
+                sections="\n".join(sections),
+                text=html.escape(text),
+            ).encode("utf-8")
+            return self.send_bytes(req, page, "text/html; charset=utf-8")
+        if self.handle_live(req, rest):
+            return
+        if rest == "copy.js":
+            return self.send_bytes(req, REPORT_SCRIPT.encode("utf-8"), "text/javascript; charset=utf-8")
+        if rest.startswith("download/"):
+            self.send_bytes(req, self.report, "text/plain; charset=utf-8", {
+                "Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(self.name)})
+            with self.lock:
+                self.progress, self.done = 1.0, True
+            return
+        return req.send_error(404)
+
+    def _when(self) -> str:
+        """When the report was shared, for the page's subtitle."""
+        return "Report from " + time.strftime("%Y-%m-%d %H:%M", time.localtime(self.created))
 
 
 # --------------------------------------------------------------------------- #
@@ -1388,8 +1698,294 @@ def screen_sizes(dump: str, node_id) -> set | None:
     return None
 
 
+def screen_readers(dump: str, node_id) -> list[str]:
+    """Names of the programs reading a node (PipeWire links out of it), e.g. our own capture
+    (gst-launch-1.0) and Steam's Game Recording, if it's recording."""
+    try:
+        objs = json.loads(dump)
+    except Exception:
+        return []
+    objs = [o for o in objs if isinstance(o, dict)] if isinstance(objs, list) else []
+    nodes = {o.get("id"): (o.get("info") or {}).get("props") or {}
+             for o in objs if o.get("type") == "PipeWire:Interface:Node"}
+    names = []
+    for o in objs:
+        info = o.get("info") or {}
+        if o.get("type") == "PipeWire:Interface:Link" and info.get("output-node-id") == node_id:
+            props = nodes.get(info.get("input-node-id")) or {}
+            name = (props.get("application.process.binary") or props.get("application.name")
+                    or props.get("node.name") or f"node {info.get('input-node-id')}")
+            state = info.get("state")
+            names.append(f"{name} ({state})" if state and state != "active" else str(name))
+    return names
+
+
+def other_screen_readers(dump: str, node_id) -> list[str]:
+    """Readers of the screen other than our own capture (and its size checks): both are
+    gst-launch-1.0. Anything else is another recorder, most likely Steam's Game Recording."""
+    return [r for r in screen_readers(dump, node_id) if not r.startswith("gst-launch")]
+
+
+# Bluetooth addresses (in Bluetooth speaker and headset names) are masked in the report.
+MAC_RE = re.compile(r"([0-9A-Fa-f]{2})[_:]([0-9A-Fa-f]{2})[_:]([0-9A-Fa-f]{2})[_:][0-9A-Fa-f]{2}[_:][0-9A-Fa-f]{2}[_:][0-9A-Fa-f]{2}")
+
+
+# A drive's partition ID (in an SD card's mount path) is shortened to its first 8 characters:
+# enough to tell drives apart in a report, not the whole ID.
+UUID_RE = re.compile(r"(?<![0-9A-Fa-f-])([0-9A-Fa-f]{8})-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(?![0-9A-Fa-f-])")
+
+
+def mask_ids(text: str) -> str:
+    return UUID_RE.sub(r"\1…", MAC_RE.sub("XX_XX_XX_XX_XX_XX", text))
+
+
+def os_release(path: str = "/etc/os-release") -> dict:
+    out = {}
+    try:
+        for line in Path(path).read_text(errors="replace").splitlines():
+            k, sep, v = line.partition("=")
+            if sep:
+                out[k.strip()] = v.strip().strip('"')
+    except OSError:
+        pass
+    return out
+
+
+# Oldest SteamOS the capture is known to work on. On 3.7 (gamescope 3.16.14) the screen
+# stream stops handing out frames (in games especially) and nothing on our side gets them
+# back; 3.9 (the October 2026 update) works. 3.8 is untested, so it gets the note too.
+MIN_STEAMOS = (3, 9)
+MIN_STEAMOS_TEXT = "SteamOS 3.9 (the October 2026 update)"
+
+
+def steamos_too_old(osr: dict) -> str | None:
+    """SteamOS's version if it's older than MIN_STEAMOS, else None (also on other systems)."""
+    if osr.get("ID") != "steamos":
+        return None
+    m = re.match(r"(\d+)\.(\d+)", osr.get("VERSION_ID", ""))
+    if not m or (int(m.group(1)), int(m.group(2))) >= MIN_STEAMOS:
+        return None
+    return osr["VERSION_ID"]
+
+
+def deck_model() -> str:
+    """Jupiter is the LCD Steam Deck, Galileo the OLED (the model name, not a serial)."""
+    try:
+        name = Path("/sys/class/dmi/id/product_name").read_text().strip()
+    except OSError:
+        return "?"
+    return {"Jupiter": "Steam Deck LCD (Jupiter)", "Galileo": "Steam Deck OLED (Galileo)"}.get(name, name)
+
+
+def steam_client_build(home: str) -> str:
+    """Steam client branch and build, from its package manifest (e.g. steamdeck_stable 1764025200)."""
+    found = []
+    for base in (Path(home) / ".local/share/Steam/package", Path(home) / ".steam/steam/package"):
+        for m in base.glob("steam_client_*.manifest") if base.is_dir() else []:
+            try:
+                v = re.search(r'"version"\s+"(\d+)"', m.read_text(errors="replace"))
+            except OSError:
+                continue
+            branch = m.name[len("steam_client_"):-len(".manifest")]
+            if v:
+                found.append((m.stat().st_mtime, f"{branch} {v.group(1)}"))
+        if found:
+            break
+    return max(found)[1] if found else "?"
+
+
+def capture_log_view(tail: str, keep: int = 40) -> list[str]:
+    """The end of capture.log, tidied for the report (the file itself keeps everything):
+    - each start's full command line is left out; its "==== time engine" header stays
+    - of GStreamer's format lines, only the screen source's own (what gamescope gave) stays
+    - ffmpeg's "Non-monotonic DTS" notes (a frame's time moved by 1/90000 s, harmless; they
+      can fill the whole log while capture runs fine) are counted instead of shown
+    - a line repeated back to back is shown once with a count"""
+    lines = [l.rstrip() for l in tail.splitlines() if l.strip()][1:]  # the first may be cut off
+    out, dts, skip_cmd = [], 0, False
+    for l in lines:
+        if skip_cmd:
+            skip_cmd = False
+            if l.startswith(("{ gst-launch", "gst-launch")):
+                continue
+        if l.startswith("==== "):
+            skip_cmd = True
+        elif "Non-monotonic DTS" in l:
+            dts += 1
+            continue
+        elif l.startswith("/GstPipeline:") and " caps = " in l and "GstPipeWireSrc" not in l:
+            continue
+        if out and (out[-1][0] == l):
+            out[-1][1] += 1
+        else:
+            out.append([l, 1])
+    view = [l if n == 1 else f"{l}  (×{n})" for l, n in out][-keep:] or ["(empty)"]
+    if dts:
+        view.append(f"({dts} \"Non-monotonic DTS\" notes from ffmpeg left out: harmless one-tick timestamp nudges)")
+    return view
+
+
 CAPS_RE = re.compile(r"pipewiresrc\d*\.GstPad:src: caps = video/x-raw.*?width=\(int\)(\d+), height=\(int\)(\d+)")
 SCREEN_NAG_SECONDS = 60  # toast again this often while the warning stands
+
+
+TEST_SECONDS = 10  # how long each capture test variant may take
+TEST_MIN_SHOW = 0.5  # and the least it takes, so the panel's "Trying way N" can be read
+TEST_LOG_RE = re.compile(r"^\S+\s+\d+\s+\S+\s+(\w+)\s+pipewiresrc\s+\S+?:\d+:(\S+?):(?:<[^>]*>)?\s*(.*)$")
+TEST_LOG_KEEP = re.compile(r"negotiat|format|caps|state|error|fail|param|modifier|dmabuf|memfd|timeout|connect|stream", re.I)
+
+
+def test_verdict(out: str, rc: int) -> tuple[str, str, list[str]]:
+    """From one capture test run's output (gst-launch -v, GST_DEBUG=pipewiresrc:5): a
+    verdict, the format pipewiresrc settled on, and its notable debug lines (latest last)."""
+    frames = out.count("last-message = chain")
+    m = re.findall(r"pipewiresrc\d*\.GstPad:src: caps = (.*)", out)
+    caps = m[-1].strip() if m else ""
+    notes = []
+    closing = False  # after "Setting pipeline to NULL": only errors, not the routine shutdown
+    for line in out.splitlines():
+        if line.startswith("Setting pipeline to NULL"):
+            closing = True
+            continue
+        t = TEST_LOG_RE.match(line.strip())
+        if closing:
+            bad = t and (t.group(1) in ("ERROR", "WARN") or re.search(r"error|fail", t.group(3), re.I))
+            if not bad and not line.startswith(("ERROR:", "WARNING:")):
+                continue
+        if t and TEST_LOG_KEEP.search(t.group(3)):
+            notes.append(f"{t.group(1)} {t.group(2)}: {t.group(3)[:220]}")
+        elif line.startswith(("ERROR:", "WARNING:", "Setting pipeline to", "Pipeline is", "Got EOS")) or "erroneous pipeline" in line:
+            notes.append(line.strip()[:220])
+    collapsed = []
+    for n in notes:  # the same line over and over (a wait loop): once, with a count
+        if collapsed and collapsed[-1][0] == n:
+            collapsed[-1][1] += 1
+        else:
+            collapsed.append([n, 1])
+    notes = [n if c == 1 else f"{n} (x{c})" for n, c in collapsed]
+    if frames:
+        verdict = f"got frames ({frames})"
+    elif caps:
+        verdict = "agreed on a format, but no frames came"
+    elif rc == 124:
+        verdict = f"no format agreed (gave up after {TEST_SECONDS} s)"
+    else:
+        verdict = f"failed (exit {rc})"
+    return verdict, caps, notes
+
+
+def ffmpeg_vf(variant: str) -> str:
+    """ffmpeg's video filters for the capture + ffmpeg engine, per encoder variant."""
+    # Frame timing: ffmpeg can only stamp raw frames with the time it reads them from the
+    # pipe, and they arrive in bunches (several with the same time, then a gap), which
+    # plays back choppy. Re-space them at the running average frame rate, never more than
+    # 0.1 s behind or 0.05 s ahead of arrival, so they stay locked to real time (and the
+    # audio) while bunches get spread back out. Adapts to 60 / 40 / 30 fps by itself.
+    # (at least 2 ms apart, or the 90 kHz recording clock rounds two frames together)
+    dejitter = ("setpts='if(eq(N,0),PTS,max(PREV_OUTPTS+0.002/TB,"
+                "clip(PREV_OUTPTS+(PTS-STARTPTS)/N,PTS-0.1/TB,PTS+0.05/TB)))'")
+    # Colour: the screen is full-range RGB; convert to standard video colour (BT.709,
+    # limited range) and label it so, instead of leaving the RGB labels on YUV video.
+    bt709 = "out_color_matrix=bt709:out_range=tv"
+    label = "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
+    return {
+        "hwupload": f"{dejitter},hwupload,scale_vaapi=format=nv12:{bt709}"
+                    f":out_color_primaries=bt709:out_color_transfer=bt709,{label}",
+        "hwupload_basic": f"{dejitter},hwupload,scale_vaapi=format=nv12,{label}",  # older ffmpeg
+        "swconvert": f"{dejitter},scale={bt709},format=nv12,{label},hwupload",
+    }.get(variant, f"{dejitter},hwupload,scale_vaapi=format=nv12,{label}")
+
+
+def screen_grab(src: str, w: int, h: int, extra: str = "", scale: bool = True) -> str:
+    """The capture + ffmpeg engine's screen grab: gamescope's picture as BGRx at w x h.
+    scale=True (the buffer's way) fits any picture into w x h with videoscale, borders added,
+    so a display change doesn't break the stream. scale=False (a capture test way) leaves
+    videoscale out. Any raw format is accepted, so whatever the first reader of gamescope's
+    screen chose (Steam's recording picks NV12) gets converted."""
+    head = f"{src}{extra} do-timestamp=true keepalive-time={KEEPALIVE_MS}"
+    if not scale:
+        return f"{head} ! videoconvert ! video/x-raw,format=BGRx,width={w},height={h}"
+    return (f"{head} ! videoconvert ! videoscale add-borders=true ! "
+            f"video/x-raw,format=BGRx,width={w},height={h},pixel-aspect-ratio=1/1")
+
+
+ENCODE_TEST_SECONDS = 4  # video each whole-chain test way records
+
+
+def ffmpeg_video_args(vf: str, kbps: int) -> list[str]:
+    """ffmpeg's video encoding options for the capture + ffmpeg engine (h264_vaapi), shared
+    by the buffer and the capture test."""
+    return [
+        "-vf", vf, "-c:v", "h264_vaapi",
+        "-b:v", f"{kbps}k", "-maxrate", f"{kbps}k",
+        "-g", "120", "-bf", "0",
+        "-force_key_frames", f"expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+{SEGMENT_SECONDS}))",
+        "-fps_mode", "passthrough",
+        # Fine encoder clock: otherwise timestamps are rounded to the input's nominal rate
+        # (25 fps for a raw pipe), which lands neighbouring frames on the same tick.
+        "-enc_time_base:v", "1:90000",
+        "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+    ]
+
+
+def encode_test_cmd(src: str, w: int, h: int, variant: str | None, kbps: int, out_file: str) -> str:
+    """Shell line for a whole-chain test way: the buffer's screen grab piped into ffmpeg,
+    ENCODE_TEST_SECONDS of video into out_file with the buffer's GPU encoder settings
+    (variant, see ffmpeg_vf), or with variant None only counting frames (no file)."""
+    gst = (f"gst-launch-1.0 -q {screen_grab(src, w, h)} ! queue max-size-buffers=4 leaky=downstream ! "
+           "fdsink fd=3 sync=false 3>&1 1>&2")
+    ff = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostats", "-progress", "pipe:2"]
+    if variant is not None:
+        ff += ["-vaapi_device", "/dev/dri/renderD128"]
+    ff += ["-thread_queue_size", "64", "-use_wallclock_as_timestamps", "1", "-framerate", "60",
+           "-f", "rawvideo", "-pix_fmt", "bgr0", "-video_size", f"{w}x{h}", "-i", "pipe:0", "-map", "0:v"]
+    if variant is None:
+        ff += ["-t", str(ENCODE_TEST_SECONDS), "-f", "null", "-"]
+    else:
+        ff += [*ffmpeg_video_args(ffmpeg_vf(variant), kbps), "-t", str(ENCODE_TEST_SECONDS), "-f", "mpegts", "-y", out_file]
+    return f"{{ {gst}; }} | exec {' '.join(shlex.quote(a) for a in ff)}"
+
+
+def encode_verdict(out: str, rc: int, size: int, count_only: bool, kbps: int = 0) -> tuple[str, list[str]]:
+    """From one whole-chain test way: a verdict and ffmpeg's notable lines."""
+    frames = max([int(x) for x in re.findall(r"^frame=(\d+)", out, re.M)] or [0])
+    ended = "progress=end" in out
+    if count_only:
+        verdict = (f"frames reached ffmpeg ({frames})" if frames
+                   else ("no frames reached ffmpeg" + (f" (gave up after {ENCODE_TEST_SECONDS + 10} s)" if rc == 124 else "")))
+    elif size and frames:
+        got = size * 8 / ENCODE_TEST_SECONDS / 1000
+        verdict = (f"made video ({frames} frames, {max(1, size // 1024)} KB, about {got:.0f} kbps"
+                   + (f" of {kbps} asked" if kbps else "") + ")"
+                   + ("  ← far below the bitrate asked for: blocky picture" if kbps and got < kbps / 5 else ""))
+    elif frames:
+        verdict = f"encoded {frames} frames but wrote nothing"
+    else:
+        verdict = "no video made" + (f" (gave up after {ENCODE_TEST_SECONDS + 10} s)" if rc == 124 and not ended else f" (exit {rc})")
+    keep = [l.strip() for l in out.splitlines()
+            if l.strip() and not re.match(r"^[a-z_0-9]+=", l.strip()) and "Guessed Channel Layout" not in l]
+    notes = []
+    for l in keep:
+        if not notes or notes[-1] != l[:220]:
+            notes.append(l[:220])
+    return verdict, notes[-6:]
+
+
+def mem_available() -> int | None:
+    """The kernel's estimate of memory programs can still get, in bytes (it counts caches it
+    can drop). One small read of /proc/meminfo."""
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def mb_text(n: int) -> str:
+    return f"{n / 1024 ** 3:.1f} GB" if n >= 1024 ** 3 else f"{round(n / 1024 ** 2)} MB"
 
 
 def caps_sizes(text: str) -> list[tuple[int, int]]:
@@ -1424,6 +2020,15 @@ def gamescope_running(proc_root: str = "/proc") -> bool:
         except OSError:
             continue
     return False
+
+
+def group_alive(pgid: int) -> bool:
+    """Whether any process of a process group is still running."""
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except OSError:  # none left (or not ours)
+        return False
 
 
 def _capture_scan(proc_root: str = "/proc") -> list[int]:
@@ -1463,6 +2068,23 @@ class Plugin:
     sleep_mark: float | None = None  # last (sleep-counting clock - monotonic clock)
     strays_stopped: int = 0  # leftover captures stopped since the plugin started
     empty_since: float | None = None  # when the buffer was last seen empty while recording is on
+    # Memory safe mode (see MEM_LOW_BYTES). All reset when the buffer starts afresh.
+    mem_cap: int | None = None  # bytes the RAM buffer may hold while locked; None: not locked
+    mem_locked_at: float = 0.0
+    mem_toasted: bool = False  # the low-memory toast went out for this buffer
+    mem_lowest: int | None = None  # lowest available memory seen while recording to RAM
+    mem_lowest_at: float = 0.0
+    mem_trimmed: int = 0  # bytes of old footage given back by the lock
+    capture_size: tuple[int, int] = (1280, 800)  # the screen's size at the last capture start
+    last_save: list[str] = []  # how the last save was cut, for Diagnostics (see _note_save)
+    # Capture test (Settings › Troubleshooting): its report lines, for Diagnostics.
+    testing: bool = False
+    test_report: list[str] = []
+    # Low disk space for a buffer on the SSD (only warned about).
+    disk_short: bool = False
+    disk_toasted: bool = False
+    disk_need: int = 0
+    disk_room: int = 0
     share: "ShareServer | None" = None  # the clip being shared to a phone, if any
     buffer_dir: Path | None = None
     saving: bool = False
@@ -1479,6 +2101,8 @@ class Plugin:
     screen_base = None  # its sizes once the capture is going; a change means a new display
     screen_now = None
     screen_changed: bool = False  # the display changed: the picture froze or got squeezed
+    other_readers: list = []  # other programs reading gamescope's screen (Steam's Game Recording, most likely)
+    other_first: bool = False  # one was already reading it when this capture started
     screen_why: str = ""
     screen_nagged: float = 0.0  # when the last toast went out
     caps_log_pos: int = 0  # where this capture's lines start in capture.log
@@ -1498,6 +2122,8 @@ class Plugin:
     last_download: dict | None = None
     reader: ButtonReader | None = None
     combo_down: bool = False
+    combo_recording: float = 0.0  # until when Settings is recording a new combo (presses go there)
+    combo_live: tuple = ()
     last_debug_emit: float = 0.0
 
     # ----------------------------- settings ----------------------------- #
@@ -1509,6 +2135,19 @@ class Plugin:
                 s.update(json.loads(settings_file().read_text(encoding="utf-8")))
         except Exception:
             logger.exception("Could not read settings, using defaults")
+        s["video_bitrate_kbps"] = quality_level(s.get("video_bitrate_kbps"))
+        old = s.get("combo")
+        s["combo"] = combo_bits(old)
+        wanted = OLD_COMBOS.get(old) if isinstance(old, str) else old
+        try:
+            same = combo_order(int(b) for b in wanted) == s["combo"]
+        except (TypeError, ValueError):
+            same = False
+        if not same:  # e.g. 0.6.6's Steam + Start, which opens a Steam menu
+            was = combo_name(wanted) if wanted and isinstance(wanted, list) else "Your button combo"
+            s["combo_notice"] = (f"{was} can't be used any more, so the combo is {combo_name(s['combo'])} now. "
+                                 "You can set your own in Settings › Shortcut.")
+        s["ram_max_gb"] = ram_max_gb(s.get("ram_max_gb"))
         Plugin.settings = s
 
     async def _save_settings(self):
@@ -1590,7 +2229,7 @@ class Plugin:
                     if not audio_enc and await self._has_element("opusenc", env):
                         audio_enc, audio_codec = "opusenc bitrate=128000", "opus"
                 for name, post, enc in options:
-                    kbps = int(Plugin.settings.get("video_bitrate_kbps", 12000))
+                    kbps = self._video_kbps()
                     e = Engine(name, env, post, encoder_variants(enc, kbps))
                     e.audio_encoder, e.audio_codec = audio_enc, audio_codec
                     engines.append(e)
@@ -1638,9 +2277,32 @@ class Plugin:
         Plugin.mic_note = "No microphone found, recording without it"
         return None
 
-    def _choose_buffer_dir(self) -> Path:
+    @staticmethod
+    def _video_kbps() -> int:
+        """The video bitrate a capture uses now: the quality level at the capture's size."""
+        w, h = Plugin.capture_size
+        return scaled_kbps(int(Plugin.settings.get("video_bitrate_kbps", 8000)), w, h)
+
+    @staticmethod
+    def _audio_tracks_planned() -> int:
+        st = Plugin.settings
+        return int(bool(st.get("record_audio", True))) + int(bool(st.get("record_mic", False)))
+
+    def _buffer_plan(self) -> dict:
+        """Where the buffer goes and why: RAM, unless the user chose the SSD, or it's expected
+        to take more than the user's RAM limit (ram_max_gb) at this length, quality and size."""
+        ram_max = int(ram_max_gb(Plugin.settings.get("ram_max_gb")) * 1024 ** 3)
         minutes = int(Plugin.settings.get("buffer_minutes", 10))
-        if minutes <= RAM_BUFFER_MAX_MINUTES and Path("/dev/shm").is_dir():
+        kbps = self._video_kbps()
+        total = (kbps + AUDIO_KBPS * self._audio_tracks_planned()) * 1000 / 8 * minutes * 60
+        why = ("forced" if Plugin.settings.get("buffer_on_ssd", False)
+               else "size" if total > ram_max
+               else "" if Path("/dev/shm").is_dir() else "no_ram")
+        return {"minutes": minutes, "kbps": kbps, "bytes": int(total), "ram": not why, "why": why,
+                "size": "x".join(map(str, Plugin.capture_size)), "ram_max": ram_max}
+
+    def _choose_buffer_dir(self) -> Path:
+        if self._buffer_plan()["ram"]:
             return Path("/dev/shm") / PLUGIN_SLUG
         return Path(deck_home()) / ".cache" / PLUGIN_SLUG / "buffer"
 
@@ -1712,6 +2374,10 @@ class Plugin:
             Plugin.variant_index = 0
         engine, enc = variants[Plugin.variant_index]
 
+        # The screen first: its size sets the bitrate, and with it where the buffer goes.
+        await self._find_screen(engine.env)
+        if engine.kind == "ffmpeg":
+            Plugin.capture_size = await self._screen_caps(engine.env)
         bdir = self._choose_buffer_dir()
         # Clear any old buffer (ours only). After a sleep, what was recorded before it stays
         # (moved into PARTS_DIR by _after_sleep).
@@ -1725,12 +2391,15 @@ class Plugin:
                 pass
         bdir.mkdir(parents=True, exist_ok=True)
         Plugin.buffer_dir = bdir
+        if not keep_parts:  # a fresh buffer: memory safe mode and the space warning start over
+            Plugin.mem_cap, Plugin.mem_toasted, Plugin.mem_trimmed = None, False, 0
+            Plugin.mem_lowest = None
+            Plugin.disk_short, Plugin.disk_toasted = False, False
 
         minutes = int(Plugin.settings.get("buffer_minutes", 10))
         max_files = math.ceil(minutes * 60 / SEGMENT_SECONDS) + 3
         seg_ns = SEGMENT_SECONDS * 1_000_000_000
 
-        await self._find_screen(engine.env)
         if engine.kind == "ffmpeg":
             await self._start_ffmpeg(engine, enc, bdir, max_files)
             return
@@ -1791,6 +2460,7 @@ class Plugin:
         Plugin.screen_src = "pipewiresrc"
         Plugin.screen_node_id = Plugin.screen_base = Plugin.screen_now = Plugin.caps_first = None
         Plugin.screen_changed, Plugin.screen_why = False, ""
+        Plugin.other_readers, Plugin.other_first = [], False
         rc, out = await run_cmd(["pw-dump"], env, timeout=10)
         nodes = screen_nodes(out) if rc == 0 else []
         node = pick_screen_node(nodes)
@@ -1801,6 +2471,12 @@ class Plugin:
             logger.warning("Screen source: " + Plugin.screen_note)
             return
         Plugin.screen_node_id = node["id"]
+        # Something else already recording the screen when this capture starts? Then the
+        # capture may get that recording's picture (Steam's leaves out its own menus).
+        Plugin.other_readers = other_screen_readers(out, node["id"])
+        Plugin.other_first = bool(Plugin.other_readers)
+        if Plugin.other_readers:
+            logger.info(f"Screen already being read by: {', '.join(Plugin.other_readers)}")
         _, info = await run_cmd(["gst-inspect-1.0", "pipewiresrc"], env, timeout=20)
         if "target-object" in info and node["serial"] is not None:
             Plugin.screen_src = f"pipewiresrc target-object={node['serial']}"
@@ -1815,6 +2491,7 @@ class Plugin:
         picture freezes on its last frame (sound goes on). Say so once, so the user can
         turn recording off and on."""
         if not Plugin.proc or Plugin.proc.returncode is not None:
+            Plugin.other_readers = []
             return
         if Plugin.screen_changed:
             if time.time() - Plugin.screen_nagged >= SCREEN_NAG_SECONDS:
@@ -1840,6 +2517,11 @@ class Plugin:
         rc, out = await run_cmd(["pw-dump"], Plugin.engine.env if Plugin.engine else clean_env(), timeout=10)
         if rc != 0:
             return
+        others = other_screen_readers(out, Plugin.screen_node_id)
+        if others != Plugin.other_readers:
+            logger.info(f"Other screen readers: {', '.join(others) or 'none'}")
+            Plugin.other_readers = others
+            await self._emit_status()
         sizes = screen_sizes(out, Plugin.screen_node_id)
         Plugin.screen_now = sizes
         if Plugin.screen_base is None:
@@ -1870,31 +2552,12 @@ class Plugin:
 
     async def _start_ffmpeg(self, engine: Engine, variant: str, bdir: Path, max_files: int):
         """GStreamer grabs gamescope's screen (raw frames), ffmpeg encodes on the GPU."""
-        w, h = await self._screen_caps(engine.env)
-        kbps = int(Plugin.settings.get("video_bitrate_kbps", 12000))
+        w, h = Plugin.capture_size
+        kbps = self._video_kbps()
         use_audio = bool(Plugin.settings.get("record_audio", True)) and engine.audio_encoder
-        # Frame timing: ffmpeg can only stamp raw frames with the time it reads them from the
-        # pipe, and they arrive in bunches (several with the same time, then a gap), which
-        # plays back choppy. Re-space them at the running average frame rate, never more than
-        # 0.1 s behind or 0.05 s ahead of arrival, so they stay locked to real time (and the
-        # audio) while bunches get spread back out. Adapts to 60 / 40 / 30 fps by itself.
-        # (at least 2 ms apart, or the 90 kHz recording clock rounds two frames together)
-        dejitter = ("setpts='if(eq(N,0),PTS,max(PREV_OUTPTS+0.002/TB,"
-                    "clip(PREV_OUTPTS+(PTS-STARTPTS)/N,PTS-0.1/TB,PTS+0.05/TB)))'")
-        # Colour: the screen is full-range RGB; convert to standard video colour (BT.709,
-        # limited range) and label it so, instead of leaving the RGB labels on YUV video.
-        bt709 = "out_color_matrix=bt709:out_range=tv"
-        label = "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
-        vf = {
-            "hwupload": f"{dejitter},hwupload,scale_vaapi=format=nv12:{bt709}"
-                        f":out_color_primaries=bt709:out_color_transfer=bt709,{label}",
-            "hwupload_basic": f"{dejitter},hwupload,scale_vaapi=format=nv12,{label}",  # older ffmpeg
-            "swconvert": f"{dejitter},scale={bt709},format=nv12,{label},hwupload",
-        }.get(variant, f"{dejitter},hwupload,scale_vaapi=format=nv12,{label}")
+        vf = ffmpeg_vf(variant)
         gst = (
-            f"gst-launch-1.0 -v {Plugin.screen_src} do-timestamp=true keepalive-time={KEEPALIVE_MS} ! "
-            f"videoconvert ! videoscale add-borders=true ! "
-            f"video/x-raw,format=BGRx,width={w},height={h},pixel-aspect-ratio=1/1 ! "
+            f"gst-launch-1.0 -v {screen_grab(Plugin.screen_src, w, h)} ! "
             "queue max-size-buffers=4 leaky=downstream ! fdsink fd=3 sync=false 3>&1 1>&2"
         )
         ff = [
@@ -1921,15 +2584,7 @@ class Plugin:
             ff += pulse_in + [mic]
             audio_maps.append(f"{len(audio_maps) + 1}:a")
         ff += [
-            "-map", "0:v",
-            "-vf", vf, "-c:v", "h264_vaapi", "-b:v", f"{kbps}k", "-maxrate", f"{kbps}k",
-            "-g", "120", "-bf", "0",
-            "-force_key_frames", f"expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+{SEGMENT_SECONDS}))",
-            "-fps_mode", "passthrough",
-            # Fine encoder clock: otherwise timestamps are rounded to the input's nominal rate
-            # (25 fps for a raw pipe), which lands neighbouring frames on the same tick.
-            "-enc_time_base:v", "1:90000",
-            "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+            "-map", "0:v", *ffmpeg_video_args(vf, kbps),
         ]
         for m in audio_maps:
             ff += ["-map", m]
@@ -1987,6 +2642,17 @@ class Plugin:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except Exception:
                     pass
+        if proc:
+            # ffmpeg exiting doesn't end the whole capture: gst-launch takes a moment to shut
+            # down after it. Give the rest of its process group that moment, then end what's
+            # left, so _kill_strays doesn't count our own capture as a leftover one.
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and group_alive(proc.pid):
+                await asyncio.sleep(0.1)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
         await self._kill_strays()
         Plugin.status = "stopped"
         await self._emit_status()
@@ -2026,6 +2692,14 @@ class Plugin:
             except Exception:
                 logger.exception("empty buffer check")
             try:
+                await self._check_memory()
+            except Exception:
+                logger.exception("memory check")
+            try:
+                await self._check_disk()
+            except Exception:
+                logger.exception("disk space check")
+            try:
                 await self._check_screen()
             except Exception:
                 logger.exception("screen check")
@@ -2035,7 +2709,7 @@ class Plugin:
             except Exception:
                 logger.exception("button reader rescan")
             try:
-                if not Plugin.settings.get("enabled", True) or Plugin.status == "error":
+                if not Plugin.settings.get("enabled", True) or Plugin.status == "error" or Plugin.testing:
                     continue
                 proc = Plugin.proc
                 if proc is None:
@@ -2063,8 +2737,16 @@ class Plugin:
                 logger.exception("watchdog")
 
     def _on_buttons(self, buttons: int):
-        bits = COMBOS.get(Plugin.settings.get("combo", "steam_r2"), COMBOS["steam_r2"])
-        down = all((buttons >> b) & 1 for b in bits)
+        if Plugin.combo_recording > time.monotonic():
+            # Setting a new combo: report what's held, and save nothing meanwhile.
+            live = tuple(b for b in BUTTON_NAMES if (buttons >> b) & 1)
+            if live != Plugin.combo_live:
+                Plugin.combo_live = live
+                asyncio.ensure_future(decky.emit("combo_live", list(live), combo_name(live) if live else ""))
+            down = False
+        else:
+            bits = combo_bits(Plugin.settings.get("combo"))
+            down = all((buttons >> b) & 1 for b in bits)
         if down != Plugin.combo_down:
             Plugin.combo_down = down
             asyncio.ensure_future(decky.emit("combo", down))
@@ -2342,6 +3024,7 @@ class Plugin:
             if not pieces:
                 return {"ok": False, "error": "Replay buffer is empty, try again in a few seconds"}
             length = max(1.0, sum(n for _, n in pieces))
+            save_note = self._note_save(seconds, end_offset, start_t, end_t, lead, timed, pieces)
 
             out_dir, note = self._resolve_save_dir()
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -2359,8 +3042,11 @@ class Plugin:
                         logger.warning(f"Couldn't read where {files[0].name} starts; the sound may be up to 21 ms early")
                     if dest != out:
                         made.append(dest)
-                    rc, log = await run_cmd(cut_args(files, lead, max(0.3, n), Plugin.audio_tracks,
-                                                     Plugin.audio_codec, dest, start), clean_env(), timeout=300)
+                    args = cut_args(files, lead, max(0.3, n), Plugin.audio_tracks, Plugin.audio_codec, dest, start)
+                    save_note.append(f"Piece {i + 1}: start points {start}, cut: "
+                                     + " ".join(f"{a} {args[j + 1]}" for j, a in enumerate(args)
+                                                if a in ("-ss", "-t", "-itsoffset")))
+                    rc, log = await run_cmd(args, clean_env(), timeout=300)
                     if rc != 0 or not dest.exists() or dest.stat().st_size == 0:
                         break
                     if i < len(pieces) - 1:
@@ -2397,6 +3083,7 @@ class Plugin:
                     out.unlink()
                 except FileNotFoundError:
                     pass
+                save_note.append(f"Result: ffmpeg failed ({rc}): {log.strip()[-200:]}")
                 logger.error(f"ffmpeg failed ({rc}): {log}")
                 return {"ok": False, "error": f"ffmpeg failed: {log.strip()[-200:]}"}
             if len(pieces) > 1:
@@ -2411,6 +3098,8 @@ class Plugin:
             except ValueError:
                 pass
             logger.info(f"Saved clip {out} ({duration:.1f}s)")
+            save_note.append(f"Result: {out.name}, {duration:.2f} s long (asked {seconds:.0f} s, window {length:.2f} s)")
+            save_note += await self._stream_starts(out)
             return {"ok": True, "seconds": duration, "label": fmt_duration(duration),
                     "path": str(out), "folder": str(out_dir), "note": note,
                     "requested": seconds, "short": short}
@@ -2419,6 +3108,92 @@ class Plugin:
             return {"ok": False, "error": str(e)}
         finally:
             Plugin.saving = False
+
+    # ---- Diagnostics: how the buffer's files line up, and how the last save was cut ---- #
+
+    def _note_save(self, seconds, end_offset, start_t, end_t, lead, timed, pieces) -> list[str]:
+        """Start Plugin.last_save for this save (save_clip adds the cut and the result). The
+        list is shared, so what's added later shows up in Diagnostics too."""
+        now = time.time()
+        ago = lambda t: f"{now - t:.1f} s ago"
+        note = [f"Saved at {datetime.now().strftime('%H:%M:%S')}: asked {seconds:.0f} s, ending {end_offset:.1f} s "
+                f"before the press; window {ago(start_t)} to {ago(end_t)}, audio lead {lead:.2f} s",
+                f"Buffer files in the window: {len(timed)}, first {timed[0][2].name} (part {timed[0][3]}, "
+                f"{ago(timed[0][0])} to {ago(timed[0][1])}), last {timed[-1][2].name} (part {timed[-1][3]}, "
+                f"{ago(timed[-1][0])} to {ago(timed[-1][1])})",
+                f"Pieces: {len(pieces)}, lengths " + ", ".join(f"{n:.2f} s ({len(f)} files)" for f, n in pieces)]
+        Plugin.last_save = note
+        return note
+
+    async def _stream_starts(self, path: Path) -> list[str]:
+        """Each stream's start and length inside a file, by its own timestamps."""
+        rc, out = await run_cmd(["ffprobe", "-v", "error", "-show_entries",
+                                 "format=start_time,duration:stream=codec_type,start_time,duration",
+                                 "-of", "json", str(path)], clean_env(), timeout=10)
+        try:
+            j = json.loads(out) if rc == 0 else {}
+        except ValueError:
+            j = {}
+        if not j:
+            return [f"   (couldn't read {path.name}: {out.strip()[-120:]})"]
+        num = lambda v: f"{float(v):.3f}" if v not in (None, "N/A") else "?"
+        f = j.get("format", {})
+        streams = ", ".join(f"{st.get('codec_type')} from {num(st.get('start_time'))}"
+                            + (f" for {num(st.get('duration'))}" if st.get("duration") not in (None, "N/A") else "")
+                            for st in j.get("streams", []))
+        return [f"   timestamps: starts {num(f.get('start_time'))}, lasts {num(f.get('duration'))}; {streams}"]
+
+    async def _buffer_files_report(self) -> list[str]:
+        """The buffer's files in the order they were written (sleep parts first): when each
+        was written, its size, and where its own timestamps put it. Shows whether new files
+        keep arriving, and whether their timestamps run with the clock (a jump or a slow
+        timeline makes saves cut the wrong stretch)."""
+        files = [(f, f"part {i}") for i, part in enumerate(self._old_parts(), 1) for f in part]
+        files += [(f, "now") for f in self._segments()]
+        if not files:
+            return ["No buffer files"]
+        now = time.time()
+        pick = files if len(files) <= 18 else files[:3] + [None] + files[-15:]
+        lines = [f"{len(files)} files; showing {'all' if len(files) <= 18 else 'the oldest 3 and newest 15'}"]
+        rows = []
+        for item in pick:
+            if item is None:
+                lines.append("   …")
+                rows.append(None)
+                continue
+            f, part = item
+            try:
+                st = f.stat()
+            except FileNotFoundError:
+                continue
+            rc, out = await run_cmd(["ffprobe", "-v", "error", "-show_entries", "format=start_time,duration",
+                                     "-of", "csv=p=0", str(f)], clean_env(), timeout=5)
+            try:
+                start, dur = (float(x) for x in out.strip().split(",")[:2])
+            except ValueError:
+                start = dur = None
+            rows.append((st.st_mtime, start, dur))
+            prev = rows[-2] if len(rows) > 1 else None  # None after the "…" gap
+            jump = ""
+            if prev and prev[1] is not None and start is not None:
+                gap = start - (prev[1] + prev[2])
+                wall = st.st_mtime - prev[0]
+                if abs(gap) > 0.05:
+                    jump = f"  ← timestamps jump {gap:+.3f} s"
+                if abs(wall - dur) > 0.5:
+                    jump += f"  ← written {wall:.2f} s after the one before"
+            lines.append(f"   {f.name} ({part}): written {now - st.st_mtime:.1f} s ago, {st.st_size // 1024} KB, "
+                         + (f"timestamps {start:.3f} to {start + dur:.3f}" if start is not None else f"unreadable ({out.strip()[-80:]})")
+                         + jump)
+        good = [r for r in rows if r and r[1] is not None]
+        if len(good) >= 2:
+            tail = good[-min(15, len(good)):]
+            wall = tail[-1][0] - tail[0][0]
+            stamps = (tail[-1][1] + tail[-1][2]) - (tail[0][1] + tail[0][2])
+            lines.insert(1, f"Newest files: written over {wall:.2f} s, their timestamps cover {stamps:.2f} s"
+                         + (f"  ← timestamps run {'slow' if stamps < wall else 'fast'} by {abs(1 - stamps / wall) * 100:.0f}%"
+                            if wall > 1 and abs(stamps - wall) > 0.5 else ""))
+        return lines
 
     # ----------------------------- frontend API ------------------------- #
 
@@ -2449,6 +3224,272 @@ class Plugin:
         elif Plugin.empty_since is None:
             Plugin.empty_since = time.time()
 
+    async def _run_test(self, pipeline: str, env: dict, timeout: float = TEST_SECONDS) -> tuple[int, str]:
+        return await self._run_proc(["gst-launch-1.0", "-v"] + pipeline.split(" "), env, timeout)
+
+    async def _run_proc(self, args: list[str] | str, env: dict, timeout: float) -> tuple[int, str]:
+        """Run a command (a list) or a shell line (a str) in a session of its own, up to timeout
+        seconds, killed after that. Returns (exit code, 124 if it timed out; output)."""
+        try:
+            if isinstance(args, str):
+                proc = await asyncio.create_subprocess_shell(
+                    args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env,
+                    start_new_session=True)
+            else:
+                proc = await asyncio.create_subprocess_exec(
+                    *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env,
+                    start_new_session=True)
+        except FileNotFoundError:
+            return 127, f"{args if isinstance(args, str) else args[0]}: not found"
+        chunks = []
+
+        async def read():
+            while True:
+                b = await proc.stdout.read(65536)
+                if not b:
+                    break
+                chunks.append(b)
+                if sum(len(c) for c in chunks) > 4 * 1024 * 1024:
+                    break
+        rc = None
+        try:
+            await asyncio.wait_for(read(), timeout=timeout)
+            rc = await asyncio.wait_for(proc.wait(), timeout=3)
+        except asyncio.TimeoutError:
+            rc = 124
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=3)
+            except asyncio.TimeoutError:
+                pass
+        return rc, b"".join(chunks).decode(errors="replace")
+
+    async def capture_test(self):
+        if Plugin.testing:
+            return {"ok": False, "busy": True}
+        Plugin.testing = True
+        lines = [f"Run at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}, {TEST_SECONDS} s per way"]
+        got = tried = 0
+        try:
+            async with self._lock():
+                await self._stop_now()
+            engine = Plugin.engine or (Plugin.engines[0] if Plugin.engines else None)
+            env = dict(engine.env if engine else clean_env())
+            env.update({"GST_DEBUG": "pipewiresrc:5", "GST_DEBUG_NO_COLOR": "1"})
+            if engine:
+                lines.append(f"Engine: {engine.name}")
+            _, ver = await run_cmd(["gst-launch-1.0", "--version"], env, timeout=10)
+            gv = re.search(r"^GStreamer\s+(\S+)", ver, re.M)  # (the last line is the packager's web address)
+            lines.append(f"GStreamer: {gv.group(1) if gv else '?'}")
+            _, info = await run_cmd(["gst-inspect-1.0", "pipewiresrc"], env, timeout=20)
+            v = re.search(r"^\s*Version\s+(\S+)", info, re.M)
+            lines.append(f"pipewiresrc: {v.group(1) if v else '?'}")
+            w, h = Plugin.caps_first or (1280, 800)  # the buffer's last picture size (_find_screen clears it)
+            await self._find_screen(env)
+            lines.append(f"Screen source: {Plugin.screen_note or '?'}")
+            if not gamescope_running():
+                lines.append("Not tested: Gaming Mode isn't running")
+                return {"ok": False, "summary": "Gaming Mode isn't running"}
+            src = Plugin.screen_src
+            fmt = "videoconvert ! video/x-raw,format=BGRx"
+            ways = [
+                ("As the buffer does it", screen_grab(src, w, h, " num-buffers=3")),
+                ("Without scaling", screen_grab(src, w, h, " num-buffers=3", scale=False)),
+                ("Without keepalive", f"{src} num-buffers=3 ! {fmt}"),
+                ("Any raw video format", f"{src} num-buffers=3 ! video/x-raw"),
+            ]
+            if "target-object" in src and Plugin.screen_node_id is not None:
+                ways.append(("By node id", f"pipewiresrc path={Plugin.screen_node_id} num-buffers=3 ! {fmt}"))
+            # Then the whole chain the buffer runs: the screen grab piped into ffmpeg, once
+            # only counting frames, once encoded as the buffer does it, for
+            # ENCODE_TEST_SECONDS. Shows whether frames reach ffmpeg, and whether they become
+            # video at about the bitrate asked for.
+            kbps = self._video_kbps()
+            enc_ways = [
+                ("Frames reach ffmpeg (no encoding)", None),
+                ("GPU encoder as the buffer does it", "hwupload"),
+            ]
+            total = len(ways) + len(enc_ways)
+            raw = []
+            for i, (name, pipe) in enumerate(ways, 1):
+                await decky.emit("capture_test_progress", i, total, name)
+                began = time.monotonic()
+                pipeline = f"{pipe} ! fakesink sync=false silent=false"
+                rc, out = await self._run_test(pipeline, env)
+                # Each way stays on screen at least TEST_MIN_SHOW s, so its name can be read.
+                await asyncio.sleep(max(0.0, TEST_MIN_SHOW - (time.monotonic() - began)))
+                verdict, caps, notes = test_verdict(out, rc)
+                tried += 1
+                got += verdict.startswith("got frames")
+                lines.append(f"{i}. {name}: {verdict}")
+                if caps:
+                    lines.append(f"   format: {caps[:300]}")
+                if len(notes) > 10:  # how it started and how it ended
+                    notes = notes[:4] + ["…"] + notes[-6:]
+                for n in notes:
+                    lines.append(f"   {n}")
+                raw.append(f"==== {i}. {name} (exit {rc})\n{pipeline}\n{out}")
+                logger.info(f"Capture test {i} ({name}): {verdict}")
+            lines.append(f"Whole chain (screen into ffmpeg, {ENCODE_TEST_SECONDS} s of video each, {kbps} kbps):")
+            plain_env = {k: v for k, v in env.items() if not k.startswith("GST_DEBUG")}
+            tmp = Path("/dev/shm" if Path("/dev/shm").is_dir() else tempfile.gettempdir()) / f"{PLUGIN_SLUG}-enctest"
+            tmp.mkdir(parents=True, exist_ok=True)
+            enc_ok = 0
+            for k, (name, variant) in enumerate(enc_ways, len(ways) + 1):
+                await decky.emit("capture_test_progress", k, total, name)
+                began = time.monotonic()
+                out_file = tmp / f"{k}.ts"
+                cmd = encode_test_cmd(src, w, h, variant, kbps, str(out_file))
+                rc, out = await self._run_proc(cmd, plain_env, ENCODE_TEST_SECONDS + 10)
+                await asyncio.sleep(max(0.0, TEST_MIN_SHOW - (time.monotonic() - began)))
+                size = out_file.stat().st_size if out_file.exists() else 0
+                verdict, notes = encode_verdict(out, rc, size, variant is None, 0 if variant is None else kbps)
+                enc_ok += verdict.startswith(("made video", "frames reached"))
+                lines.append(f"{k}. {name}: {verdict}")
+                for n in notes:
+                    lines.append(f"   {n}")
+                raw.append(f"==== {k}. {name} (exit {rc})\n{cmd}\n{out}")
+                logger.info(f"Capture test {k} ({name}): {verdict}")
+                try:
+                    out_file.unlink()
+                except OSError:
+                    pass
+            shutil.rmtree(tmp, ignore_errors=True)
+            try:
+                (Path(decky.DECKY_PLUGIN_LOG_DIR) / "capture-test.log").write_text("\n".join(raw))
+                lines.append("Full output: capture-test.log in the plugin's log folder")
+            except OSError:
+                pass
+            return {"ok": True, "summary": f"{got} of {tried} ways got frames, {enc_ok} of {len(enc_ways)} made video"}
+        except Exception as e:
+            logger.exception("capture test")
+            lines.append(f"Test stopped: {e}")
+            return {"ok": False, "summary": str(e)}
+        finally:
+            Plugin.test_report = [mask_ids(l) for l in lines]
+            Plugin.testing = False
+            try:
+                if Plugin.settings.get("enabled", True):
+                    await self._restart()
+            except Exception:
+                logger.exception("restart after capture test")
+
+    # ---- Memory safe mode and disk space ---- #
+
+    @staticmethod
+    def _bytes_per_second() -> float:
+        return (Plugin._video_kbps() + AUDIO_KBPS * Plugin._audio_tracks_planned()) * 1000 / 8
+
+    @staticmethod
+    def _recording() -> bool:
+        return Plugin.status == "running" and bool(Plugin.proc) and Plugin.proc.returncode is None
+
+    @staticmethod
+    def _ram_buffer() -> bool:
+        return bool(Plugin.buffer_dir) and str(Plugin.buffer_dir).startswith("/dev/shm")
+
+    async def _check_memory(self):
+        """Every watchdog tick while recording to RAM: note the lowest available memory (for
+        Diagnostics), lock the buffer's size the first time it's under MEM_LOW_BYTES, and keep
+        a locked buffer within its size. Nothing unlocks it but the user (or a fresh start)."""
+        if not self._recording() or not self._ram_buffer():
+            return
+        avail = mem_available()
+        if avail is not None and (Plugin.mem_lowest is None or avail < Plugin.mem_lowest):
+            Plugin.mem_lowest, Plugin.mem_lowest_at = avail, time.time()
+        if Plugin.mem_cap is None:
+            if avail is not None and avail < MEM_LOW_BYTES:
+                await self._lock_memory(avail, trim=True)
+        else:
+            self._hold_mem_cap()
+
+    async def _lock_memory(self, avail: int, trim: bool):
+        size = self._buffer_bytes()
+        cap = int(size * (1 - MEM_TRIM)) if trim else size
+        Plugin.mem_cap = max(cap, int(self._bytes_per_second() * MEM_FLOOR_SECONDS))
+        Plugin.mem_locked_at = time.time()
+        Plugin.mem_trimmed += self._hold_mem_cap()
+        logger.warning(f"Low memory ({mb_text(avail)} available): buffer held to {mb_text(Plugin.mem_cap)}"
+                       f" (was {mb_text(size)})")
+        if not Plugin.mem_toasted:
+            Plugin.mem_toasted = True
+            await decky.emit("low_memory")
+        await self._emit_status()
+
+    def _hold_mem_cap(self) -> int:
+        """Delete the oldest buffer files (sleep parts first) until the buffer fits its locked
+        size. The newest two files stay: one of them is being written. Returns bytes freed."""
+        if Plugin.mem_cap is None:
+            return 0
+        total = self._buffer_bytes()
+        if total <= Plugin.mem_cap:
+            return 0
+        files = [f for part in self._old_parts() for f in part] + self._segments()[:-2]
+        freed = 0
+        for f in files:
+            if total - freed <= Plugin.mem_cap:
+                break
+            try:
+                size = f.stat().st_size
+                f.unlink()
+                freed += size
+            except FileNotFoundError:
+                pass
+        pdir = Plugin.buffer_dir / PARTS_DIR if Plugin.buffer_dir else None
+        if pdir and pdir.is_dir():
+            for pd in pdir.iterdir():
+                try:
+                    pd.rmdir()  # only if empty
+                except OSError:
+                    pass
+        return freed
+
+    async def clear_memory_lock(self):
+        """The panel's Clear: let the RAM buffer grow back to its full length. If memory is
+        still low it locks again at its current size, without another toast."""
+        if Plugin.mem_cap is not None:
+            logger.info("Memory safe mode cleared by the user")
+        Plugin.mem_cap = None
+        avail = mem_available()
+        if self._recording() and self._ram_buffer() and avail is not None and avail < MEM_LOW_BYTES:
+            await self._lock_memory(avail, trim=False)
+        return await self.get_state()
+
+    def _disk_numbers(self) -> tuple[int, int]:
+        """(bytes the SSD buffer needs at the current settings, bytes it has room for): free
+        space plus what the buffer already holds there, since it reuses that space."""
+        minutes = int(Plugin.settings.get("buffer_minutes", 10))
+        need = int(self._bytes_per_second() * minutes * 60 * DISK_MARGIN)
+        try:
+            room = shutil.disk_usage(deck_home()).free
+        except OSError:
+            return need, need  # can't tell: don't warn
+        if Plugin.buffer_dir and not self._ram_buffer():
+            room += self._buffer_bytes()
+        return need, room
+
+    async def _check_disk(self):
+        """Every watchdog tick while recording to the SSD: warn (toast once, panel line while
+        it lasts) when the drive can't hold the whole buffer. Only a warning."""
+        if not self._recording() or self._ram_buffer() or not Plugin.buffer_dir:
+            short = False
+        else:
+            Plugin.disk_need, Plugin.disk_room = self._disk_numbers()
+            short = Plugin.disk_room < Plugin.disk_need
+        if short != Plugin.disk_short:
+            Plugin.disk_short = short
+            if short:
+                logger.warning(f"Low disk space for the buffer: needs about {mb_text(Plugin.disk_need)},"
+                               f" room for {mb_text(Plugin.disk_room)}")
+                if not Plugin.disk_toasted:
+                    Plugin.disk_toasted = True
+                    await decky.emit("low_disk", mb_text(Plugin.disk_need), mb_text(Plugin.disk_room))
+            await self._emit_status()
+
     # ----------------------------- sharing ------------------------------ #
 
     async def share_clip(self, path: str):
@@ -2471,6 +3512,70 @@ class Plugin:
         Plugin.share = share
         rows = ["".join("1" if d else "0" for d in row) for row in qr_matrix(share.url)]
         return {"ok": True, "url": share.url, "qr": rows, "name": clip.name, "size": share.size}
+
+    async def share_screenshot(self, path: str, at: float = 0.0):
+        """Share one frame of a clip (the one at `at` seconds, where the player was paused) as
+        a PNG, the same way as a clip. Also returns a small JPEG of it for the pop-up."""
+        clip = Plugin.clip_server.resolve(path) if Plugin.clip_server else None
+        if not clip:
+            return {"ok": False, "error": "That clip couldn't be found."}
+        if Plugin.share:
+            Plugin.share.stop("something else was shared")
+            Plugin.share = None
+        ip = lan_address()
+        if not ip:
+            return {"ok": False, "error": "no_network"}
+        at = max(0.0, float(at or 0))
+        shots = screenshot_dir()
+        shutil.rmtree(shots, ignore_errors=True)  # only the one being shared is kept
+        shots.mkdir(parents=True, exist_ok=True)
+        stamp = fmt_duration(at).replace(":", "m") + "s"
+        out = shots / f"{clip.stem} at {stamp}.png"
+        # -ss before -i: seeks to the keyframe before, then decodes up to the exact frame. Paused
+        # at the very end there may be no frame left at that time: then the last one before it.
+        for t in (at, max(0.0, at - 1.0)):
+            rc, log = await run_cmd(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{t:.3f}",
+                                     "-i", str(clip), "-frames:v", "1", "-update", "1", str(out)], clean_env(), timeout=30)
+            if rc == 0 and out.exists() and out.stat().st_size > 0:
+                break
+        if rc != 0 or not out.exists() or out.stat().st_size == 0:
+            logger.error(f"screenshot failed ({rc}): {log}")
+            return {"ok": False, "error": "Couldn't take a screenshot from that clip."}
+        preview = shots / "preview.jpg"
+        rc, _ = await run_cmd(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(out),
+                               "-vf", "scale=480:-2", "-q:v", "4", str(preview)], clean_env(), timeout=30)
+        try:
+            data = "data:image/jpeg;base64," + base64.b64encode(preview.read_bytes()).decode() if rc == 0 else ""
+        except OSError:
+            data = ""
+        try:
+            share = ShareServer(out, ip, image=True)
+            share.start()
+        except Exception as e:
+            logger.exception("share_screenshot")
+            return {"ok": False, "error": f"Couldn't start sharing: {e}"}
+        Plugin.share = share
+        rows = ["".join("1" if d else "0" for d in row) for row in qr_matrix(share.url)]
+        return {"ok": True, "url": share.url, "qr": rows, "name": out.name, "size": share.size, "preview": data}
+
+    async def share_report(self, text: str):
+        """Share the diagnostics report (the text the panel shows) as a page another device
+        can open to copy or download it. Same server, link and QR code as a clip."""
+        if Plugin.share:
+            Plugin.share.stop("something else was shared")
+            Plugin.share = None
+        ip = lan_address()
+        if not ip:
+            return {"ok": False, "error": "no_network"}
+        try:
+            share = ShareServer(None, ip, report=str(text or ""))
+            share.start()
+        except Exception as e:
+            logger.exception("share_report")
+            return {"ok": False, "error": f"Couldn't start sharing: {e}"}
+        Plugin.share = share
+        rows = ["".join("1" if d else "0" for d in row) for row in qr_matrix(share.url)]
+        return {"ok": True, "url": share.url, "qr": rows, "name": "Diagnostics report", "size": share.size}
 
     async def share_status(self):
         if not Plugin.share:
@@ -2568,14 +3673,27 @@ class Plugin:
             "buffered_seconds": round(buffered),
             "buffer_bytes": self._buffer_bytes(),
             "screen_changed": Plugin.screen_changed,
+            "other_recorder": bool(Plugin.other_readers),
+            "other_first": bool(Plugin.other_readers) and Plugin.other_first,
             "buffer_stalled": Plugin.empty_since is not None and time.time() - Plugin.empty_since >= STALL_HINT_SECONDS,
+            "steamos_old": steamos_too_old(os_release()),
             "buffer_location": "RAM" if Plugin.buffer_dir and str(Plugin.buffer_dir).startswith("/dev/shm") else "disk",
+            "mem_locked": Plugin.mem_cap is not None,
+            "disk_short": Plugin.disk_short,
+            # For the Longest replay setting: what an SSD buffer would need, and the room for it.
+            **dict(zip(("disk_need", "disk_room"), self._disk_numbers())),
+            "plan": self._buffer_plan(),
+            # The chosen quality level at the sizes a docked Deck may record (Settings shows them).
+            "quality_at": {name: scaled_kbps(int(Plugin.settings.get("video_bitrate_kbps", 8000)), w, h)
+                           for name, (w, h) in (("1080p", (1920, 1080)), ("1440p", (2560, 1440)), ("4K", (3840, 2160)))},
             "save_locations": locations,
             "default_save_dir": default_save_dir(),
             "saving": Plugin.saving,
             "downloading": Plugin.download_msg,
             "buttons": Plugin.reader.describe() if Plugin.reader else "not started",
             "buttons_ok": bool(Plugin.reader and Plugin.reader.active),
+            "combo_name": combo_name(combo_bits(Plugin.settings.get("combo"))),
+            "combo_note": combo_check(combo_bits(Plugin.settings.get("combo")))[1] or "",
             "last_download": Plugin.last_download,
             "audio_tracks": Plugin.audio_tracks,
             "mic_note": Plugin.mic_note,
@@ -3267,8 +4385,35 @@ class Plugin:
         mics, default = await list_mic_sources()
         return {"mics": mics, "default": default}
 
+    async def record_combo(self, on: bool):
+        """Settings' "Set button combo" pop-up: while on (up to 2 minutes), button presses are
+        sent to it as combo_live events instead of saving replays."""
+        Plugin.combo_recording = time.monotonic() + 120 if on else 0.0
+        Plugin.combo_live = ()
+        return True
+
+    async def set_combo(self, bits: list):
+        """Saves a recorded combo, or says why it can't be used."""
+        try:
+            bits = combo_order(int(b) for b in bits)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Use exactly two buttons, held at the same time."}
+        bad, note = combo_check(bits)
+        if bad:
+            return {"ok": False, "error": bad, "name": combo_name(bits)}
+        Plugin.settings["combo"] = bits
+        Plugin.settings["combo_notice"] = ""
+        await self._save_settings()
+        Plugin.combo_recording = 0.0
+        return {"ok": True, "name": combo_name(bits), "note": note or "", "state": await self.get_state()}
+
     async def set_settings(self, patch: dict):
-        changed = {k for k, v in (patch or {}).items() if k in DEFAULTS and Plugin.settings.get(k) != v}
+        patch = dict(patch or {})
+        if "video_bitrate_kbps" in patch:
+            patch["video_bitrate_kbps"] = quality_level(patch["video_bitrate_kbps"])
+        if "ram_max_gb" in patch:
+            patch["ram_max_gb"] = ram_max_gb(patch["ram_max_gb"])
+        changed = {k for k, v in patch.items() if k in DEFAULTS and Plugin.settings.get(k) != v}
         for k in changed:
             Plugin.settings[k] = patch[k]
         await self._save_settings()
@@ -3405,10 +4550,61 @@ class Plugin:
         rec.append(f"Captures running: {len(groups)} (should be {want})"
                    + ("  ← extra ones are stopped when the buffer restarts" if len(groups) > want else ""))
         rec.append(f"Leftover captures stopped since the plugin started: {Plugin.strays_stopped}")
+        segs = self._segments()
+        if Plugin.status == "running":
+            if segs:
+                try:
+                    age = time.time() - segs[-1].stat().st_mtime
+                except OSError:
+                    age = 0.0  # replaced just now: it's fresh
+                rec.append(f"Newest buffer file: written {age:.0f} s ago"
+                           + ("  ← nothing new for a while: frames may not be arriving" if age > 3 * SEGMENT_SECONDS else ""))
+            else:
+                since = time.time() - Plugin.started_at
+                rec.append(f"Newest buffer file: none yet, {since:.0f} s after the capture started")
+        if Plugin.screen_node_id is not None:
+            rc, dump = await run_cmd(["pw-dump"], Plugin.engine.env if Plugin.engine else clean_env(), timeout=10)
+            readers = screen_readers(dump, Plugin.screen_node_id) if rc == 0 else []
+            rec.append(f"Reading the screen: {', '.join(readers) or 'nothing'}"
+                       if rc == 0 else "Reading the screen: couldn't ask PipeWire")
+            rec.append("Another recorder was reading the screen when this capture started: "
+                       + ("yes" if Plugin.other_first else "no"))
+        avail = mem_available()
+        stamp = lambda t: datetime.fromtimestamp(t).strftime("%H:%M:%S")
+        if avail is not None:
+            line = f"Available memory: {mb_text(avail)} now"
+            if Plugin.mem_lowest is not None:
+                line += f", lowest while recording to RAM {mb_text(Plugin.mem_lowest)} (at {stamp(Plugin.mem_lowest_at)})"
+            rec.append(line + (f"  ← under {mb_text(MEM_LOW_BYTES)}" if avail < MEM_LOW_BYTES else ""))
+        if Plugin.mem_cap is not None:
+            rec.append(f"Memory safe mode: on since {stamp(Plugin.mem_locked_at)}, buffer held to {mb_text(Plugin.mem_cap)}"
+                       f" (gave back {mb_text(Plugin.mem_trimmed)} of old footage)")
+        elif Plugin.mem_toasted:
+            rec.append("Memory safe mode: was on for this buffer, cleared by the user")
+        else:
+            rec.append("Memory safe mode: off")
+        need, room = self._disk_numbers()
+        plan = self._buffer_plan()
+        rec.append(f"Video: {plan['kbps'] // 1000} Mbps at {plan['size']} "
+                   f"({QUALITY_LEVELS.get(int(Plugin.settings.get('video_bitrate_kbps', 8000)), '?')}), "
+                   f"buffer estimate {mb_text(plan['bytes'])} in "
+                   + ("RAM" if plan["ram"] else {"forced": "the SSD (Always buffer on internal SSD is on)",
+                                                  "size": f"the SSD (over the {mb_text(plan['ram_max'])} RAM limit)"}.get(plan["why"], "the SSD")))
+        if not plan["ram"]:
+            rec.append(f"SSD buffer space: needs about {mb_text(need)}, room for {mb_text(room)}"
+                       + ("  ← not enough" if room < need else ""))
         parts = self._old_parts()
         if parts:
             rec.append(f"Kept from before sleep: {len(parts)} part(s), {sum(len(x) for x in parts) * SEGMENT_SECONDS} s")
         sections.append(("Recording", rec))
+        try:
+            sections.append(("Buffer files", await self._buffer_files_report()))
+        except Exception as e:
+            sections.append(("Buffer files", [f"couldn't list: {e}"]))
+        if Plugin.last_save:
+            sections.append(("Last save", list(Plugin.last_save)))
+        if Plugin.test_report:
+            sections.append(("Capture test", list(Plugin.test_report)))
 
         check = list(Plugin.probe_report)
         try:
@@ -3431,22 +4627,38 @@ class Plugin:
         sections.append(("Newest clip", clip))
 
         mics, default_mic = await list_mic_sources()
-        audio = [f"Microphones: {', '.join(m['name'] for m in mics) or 'none found'}",
+        env = Plugin.engine.env if Plugin.engine else clean_env()
+        rc, sinks = await run_cmd(["pactl", "list", "short", "sinks"], env, timeout=5)
+        sinks = [l.split("\t")[1] for l in sinks.splitlines() if rc == 0 and l.count("\t") >= 1]
+        audio = [f"Game audio from: {await self._audio_monitor(env)}",
+                 f"Speakers and outputs: {', '.join(sinks) or 'none found'}",
+                 f"Microphones: {', '.join(m['name'] for m in mics) or 'none found'}",
                  f"Default mic: {default_mic or '?'}"]
         if Plugin.mic_note:
             audio.append(f"Mic: {Plugin.mic_note}")
-        sections.append(("Audio", audio))
+        sections.append(("Audio", [mask_ids(l) for l in audio]))
 
         mounts = removable_mounts()
+        osr = os_release()
+        rc, chan = await run_cmd(["steamos-select-branch", "-c"], clean_env(), timeout=5)
+        chan = chan.strip().splitlines()[-1].strip() if rc == 0 and chan.strip() else "?"
+        pkgs = ["gamescope", "mesa", "pipewire", "wireplumber", "gstreamer", "gst-plugin-pipewire", "ffmpeg"]
+        rc, q = await run_cmd(["pacman", "-Q", *pkgs], clean_env(), timeout=10)
+        have = dict(l.split(" ", 1) for l in q.splitlines() if l.count(" ") == 1 and not l.startswith("error"))
         sections.append(("System", [
+            f"SteamOS: {osr.get('VERSION_ID', '?')} (build {osr.get('BUILD_ID', '?')}), update channel {chan}"
+            + (f"  ← might be too old: Better Instant Replay is tested on {MIN_STEAMOS_TEXT} and newer. "
+               "Updating SteamOS should fix capture trouble." if steamos_too_old(osr) else ""),
+            f"Model: {deck_model()}, kernel {os.uname().release}",
+            f"Steam client: {steam_client_build(deck_home())}",
+            "Packages: " + (", ".join(f"{k} {have[k]}" for k in pkgs if k in have) or "couldn't read"),
             "Buttons: " + (Plugin.reader.describe() if Plugin.reader else "not started"),
-            f"Removable storage: {', '.join(m['mount'] for m in mounts) or 'none found'}",
+            mask_ids(f"Removable storage: {', '.join(m['mount'] for m in mounts) or 'none found'}"),
             f"Running as uid {os.getuid()}, Decky {getattr(decky, 'DECKY_VERSION', '?')}",
         ]))
 
         try:
-            tail = child_log_file().read_bytes()[-1500:].decode(errors="replace")
-            log = [l for l in tail.splitlines() if l.strip()][-12:] or ["(empty)"]
+            log = capture_log_view(child_log_file().read_bytes()[-131072:].decode(errors="replace"))
         except Exception:
             log = ["No capture log yet"]
         sections.append(("Capture log (last lines)", log))

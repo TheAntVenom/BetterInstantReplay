@@ -34,7 +34,8 @@ the last three minutes. The tick speed and length are up to you.
 - **Quick edits.** Trim instantly without losing quality, rename, and pick your
   own thumbnail.
 - **Share over WiFi.** Scan a QR code, or open the link on any device on your
-  WiFi, and the clip downloads. No cables, accounts or uploads.
+  WiFi, and the clip downloads. Or share a screenshot of the frame you paused
+  on. No cables, accounts or uploads.
 - **Survives sleep.** Close the Deck mid-session and your replay is still there
   when you wake it.
 - **Ready to share.** Normal `.mp4` files named after the game, like
@@ -49,7 +50,8 @@ the last three minutes. The tick speed and length are up to you.
    https://github.com/TheAntVenom/BetterInstantReplay/releases/latest/download/better-instant-replay.zip
    ```
 
-That's it. Recording starts on its own in Gaming Mode.
+That's it. Recording starts on its own in Gaming Mode. Tested on SteamOS 3.9
+(the October 2026 update) and newer.
 
 **Updating:** the plugin tells you when a new version is out, and
 **Settings › Update** has the link ready to paste. Your clips and settings are
@@ -59,10 +61,12 @@ always kept.
 
 | Setting | Options | Default |
 |---|---|---|
-| Button combo | Steam + R2, Steam + R1, Steam + L1, Steam + Start, L4 + R4, L5 + R5 | Steam + R2 |
+| Button combo | Any two buttons (Set button combo: hold them, then let go), back buttons included | Steam + R2 |
 | Tick every / Each tick adds | 0.25 to 1 second / 10 s to 2 min | 1 second / 1 min |
-| Longest replay | 5 to 30 minutes | 10 min |
-| Video quality | 4 to 16 Mbps | 12 Mbps |
+| Longest replay | 5 to 60 minutes | 10 min |
+| RAM limit for the buffer | 0.5 to 4 GB: a bigger buffer goes on the internal SSD | 1.5 GB |
+| Always buffer on internal SSD | On / off | Off |
+| Video quality | Low to Maximum (3 to 16 Mbps on the Deck's screen, more when docked, up to 4K) | High (8 Mbps) |
 | Save clips to | Internal storage or SD card | Internal |
 | Game audio / Microphone | On or off / any connected mic | On / Off |
 
@@ -70,9 +74,10 @@ always kept.
 
 - **Gaming Mode only.** In Desktop Mode it waits, and picks up again when you
   switch back.
-- **Power off clears the buffer**, since it lives in memory. Sleep doesn't.
-- **Something wrong?** **Settings › Troubleshooting** has a diagnostics report
-  you can copy.
+- **Power off clears the buffer**, since it usually lives in memory. Sleep
+  doesn't.
+- **Something wrong?** **Settings › Troubleshooting** has a capture test and a
+  diagnostics report you can copy or share over WiFi.
 
 <details>
 <summary><b>Technical details</b></summary>
