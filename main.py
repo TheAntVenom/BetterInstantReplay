@@ -1603,15 +1603,39 @@ def track_names(tracks: list[str]) -> list[str]:
     return args
 
 
+# Saving reads every buffer file of a piece at once, once per input (the picture, plus one
+# per audio track): 60 minutes is about 1800 files, so up to ~5400 open at a time. Linux
+# allows 1024 per program by default; the plugin raises that at start (raise_open_files).
+OPEN_FILES_WANTED = 65536
+
+
+def raise_open_files() -> int:
+    """Raise this process's open-file limit (inherited by ffmpeg) towards OPEN_FILES_WANTED,
+    within what the system allows. Returns the limit now, or 0 if it can't be read."""
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = OPEN_FILES_WANTED if hard == resource.RLIM_INFINITY else min(hard, OPEN_FILES_WANTED)
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+        soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+        return OPEN_FILES_WANTED if soft == resource.RLIM_INFINITY else int(soft)
+    except Exception:  # no resource module (not Linux), or not allowed
+        return 0
+
+
 def cut_args(files: list[Path], lead: float, length: float, tracks: list[str], codec: str | None,
-             out: Path, start: tuple[float, list[float]] | None = None) -> list[str]:
-    """ffmpeg command that cuts the buffer files (oldest first) into the clip out."""
+             out: Path, start: tuple[float, list[float]] | None = None,
+             listing: Path | None = None) -> list[str]:
+    """ffmpeg command that cuts the buffer files (oldest first) into the clip out. With
+    listing (a text file with the files' paths, one per line), ffmpeg reads the list from it
+    instead of the command line, which has a length limit long buffers can reach."""
     # The buffer files are pieces of one continuous recording, so they're read back to back
     # as a single stream and keep their own timestamps. (Up to 0.5.0-b15 ffmpeg's concat list
     # re-timed each file from its probed length, placing every file ~30-100 ms too early:
     # the clip's timeline came out shorter than the sound in it, so the sound slowly fell
     # behind in normal playback, ~2.5 s over 2.5 min of still screen.)
-    stream = "concat:" + "|".join(str(p) for p in files)
+    stream = f"concatf:{listing.as_posix()}" if listing else "concat:" + "|".join(str(p) for p in files)
     src = ["-probesize", "50M", "-analyzeduration", "30M", "-f", "mpegts"]
     args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
     if lead and start:
@@ -2075,6 +2099,7 @@ class Plugin:
     mem_lowest: int | None = None  # lowest available memory seen while recording to RAM
     mem_lowest_at: float = 0.0
     mem_trimmed: int = 0  # bytes of old footage given back by the lock
+    open_files: int = 0  # this process's open-file limit (see raise_open_files)
     capture_size: tuple[int, int] = (1280, 800)  # the screen's size at the last capture start
     last_save: list[str] = []  # how the last save was cut, for Diagnostics (see _note_save)
     # Capture test (Settings › Troubleshooting): its report lines, for Diagnostics.
@@ -3060,11 +3085,19 @@ class Plugin:
                         logger.warning(f"Couldn't read where {files[0].name} starts; the sound may be up to 21 ms early")
                     if dest != out:
                         made.append(dest)
-                    args = cut_args(files, lead, max(0.3, n), Plugin.audio_tracks, Plugin.audio_codec, dest, start)
+                    # The files' paths go in a list file: 60 minutes of them is too long for
+                    # one command-line argument.
+                    listing = out_dir / f".{out.stem}.files{i}-{token}.txt"
+                    listing.write_text("".join(f"{f.as_posix()}\n" for f in files), encoding="utf-8")
+                    made.append(listing)
+                    args = cut_args(files, lead, max(0.3, n), Plugin.audio_tracks, Plugin.audio_codec, dest, start, listing)
+                    need = len(files) * (1 + (len(start[1]) if start else 1)) + 32
+                    if Plugin.open_files and need > Plugin.open_files:
+                        save_note.append(f"Needs about {need} open files, the limit is {Plugin.open_files}: may fail")
                     save_note.append(f"Piece {i + 1}: start points {start}, cut: "
                                      + " ".join(f"{a} {args[j + 1]}" for j, a in enumerate(args)
                                                 if a in ("-ss", "-t", "-itsoffset")))
-                    rc, log = await run_cmd(args, clean_env(), timeout=300)
+                    rc, log = await run_cmd(args, clean_env(), timeout=max(300, n))
                     if rc != 0 or not dest.exists() or dest.stat().st_size == 0:
                         break
                     if i < len(pieces) - 1:
@@ -3075,7 +3108,7 @@ class Plugin:
                         lens = await self._track_lengths(dest)
                         if lens and max(lens) - min(lens) > 0.03:
                             rc, log = await run_cmd(cut_args(files, lead, min(lens), Plugin.audio_tracks,
-                                                             Plugin.audio_codec, dest, start), clean_env(), timeout=300)
+                                                             Plugin.audio_codec, dest, start, listing), clean_env(), timeout=max(300, n))
                             if rc != 0 or not dest.exists() or dest.stat().st_size == 0:
                                 break
                 else:
@@ -3089,7 +3122,7 @@ class Plugin:
                                                  "-f", "concat", "-safe", "0", "-i", str(lst), "-map", "0", "-c", "copy"]
                                                 + track_names(Plugin.audio_tracks)
                                                 + ["-use_editlist", "0", "-movflags", "+faststart", str(out)],
-                                                clean_env(), timeout=300)
+                                                clean_env(), timeout=max(300, length))
             finally:
                 for m in made:
                     try:
@@ -4674,6 +4707,7 @@ class Plugin:
             "Buttons: " + (Plugin.reader.describe() if Plugin.reader else "not started"),
             mask_ids(f"Removable storage: {', '.join(m['mount'] for m in mounts) or 'none found'}"),
             f"Running as uid {os.getuid()}, Decky {getattr(decky, 'DECKY_VERSION', '?')}",
+            f"Open files allowed: {Plugin.open_files or 'unknown'} (a 60 min save needs about 5,500)",
         ]))
 
         try:
@@ -4687,6 +4721,8 @@ class Plugin:
     # ----------------------------- lifecycle ---------------------------- #
 
     async def _main(self):
+        Plugin.open_files = raise_open_files()
+        logger.info(f"Open-file limit: {Plugin.open_files or 'unknown'}")
         await self._load_settings()
         try:
             child_log_file().parent.mkdir(parents=True, exist_ok=True)
