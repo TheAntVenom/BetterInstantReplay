@@ -20,17 +20,14 @@ const api = window.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deck
 const call = (method, ...args) => api.call(method, ...args);
 
 // ------------------------------------------------------------------------- //
-// Button combos. Bits of ulButtons in Steam's controller state.
+// Button combo: any two buttons, stored as bits of ulButtons in Steam's controller state
+// (the backend checks and names them: BUTTON_NAMES in main.py).
 // ------------------------------------------------------------------------- //
 
-const COMBOS = {
-  steam_r2: { label: "Steam + R2", bits: [13, 0] },
-  steam_r1: { label: "Steam + R1 (also takes a screenshot)", bits: [13, 2] },
-  steam_l1: { label: "Steam + L1", bits: [13, 3] },
-  steam_start: { label: "Steam + Start (☰)", bits: [13, 14] },
-  l5_r5: { label: "L5 + R5 (lower back)", bits: [15, 16] },
-  l4_r4: { label: "L4 + R4 (upper back)", bits: [41, 42] },
-};
+function comboBits() {
+  const c = S("combo", [13, 0]);
+  return Array.isArray(c) && c.length === 2 ? c : [13, 0];
+}
 
 const PER_TICK_OPTIONS = [10, 15, 30, 60, 90, 120];
 const TICK_MS_OPTIONS = [[1000, "1 second"], [500, "0.5 seconds"], [250, "0.25 seconds"]];
@@ -39,8 +36,11 @@ function tickMs() {
   const v = S("tick_ms", 1000);
   return TICK_MS_OPTIONS.some(([ms]) => ms === v) ? v : 1000;
 }
-const BUFFER_OPTIONS = [5, 10, 15, 20, 30];
-const BITRATE_OPTIONS = [4000, 6000, 8000, 12000, 16000];
+const BUFFER_OPTIONS = [5, 10, 15, 20, 30, 40, 50, 60];
+// Video quality levels, by their bitrate at 1280x800 (QUALITY_LEVELS in main.py).
+// Largest buffer estimate kept in RAM, in GB (RAM_MAX_OPTIONS in main.py).
+const RAM_MAX_OPTIONS = [0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4];
+const QUALITY_OPTIONS = [[3000, "Low"], [5000, "Medium"], [8000, "High"], [12000, "Very high"], [16000, "Maximum"]];
 
 function toBig(v) {
   try {
@@ -50,6 +50,11 @@ function toBig(v) {
   } catch (e) {
     return 0n;
   }
+}
+
+// A panel hint that reports a problem: its first sentence in red, the advice after it grey.
+function errText(problem, rest) {
+  return h(React.Fragment, null, h("span", { style: { color: "#ff6b6b" } }, problem), rest || "");
 }
 
 function hasBits(buttons, bits) {
@@ -246,12 +251,12 @@ async function onComboUp() {
 
 function onControllerState(states) {
   if (!states) return;
-  const combo = COMBOS[S("combo", "steam_r2")] || COMBOS.steam_r2;
+  const bits = comboBits();
   for (const st of states) {
     const buttons = st.ulButtons;
     const ctrl = st.unControllerIndex !== undefined ? st.unControllerIndex : 0;
 
-    const down = hasBits(buttons, combo.bits);
+    const down = hasBits(buttons, bits);
     if (!hold && down) onComboDown(ctrl);
     else if (hold && hold.ctrl === ctrl && !down) onComboUp();
   }
@@ -409,10 +414,9 @@ function Content() {
   }
 
   const st = s.settings;
-  const combo = COMBOS[st.combo] || COMBOS.steam_r2;
   let statusText;
   if (s.status === "running") statusText = `Recording · ${clock(s.buffered_seconds)} buffered`;
-  else if (s.status === "error") statusText = `Error: ${s.error}`;
+  else if (s.status === "error") statusText = errText(`Error: ${s.error}`); // red: recording has stopped
   else if (s.status === "waiting") statusText = s.error || "Waiting for Gaming Mode";
   else statusText = st.enabled ? "Starting…" : "Off";
 
@@ -457,7 +461,7 @@ function Content() {
     s.status === "error" && wide("Try again", async () => { setBusy(true); setState(await call("retry")); setBusy(false); }),
     // The shortcut only needs explaining when it isn't working.
     !s.buttons_ok && row(h(Field, {
-      label: `${combo.label} not detected`,
+      label: errText(`${s.combo_name || "Button combo"} not detected`), // red; the reason stays grey below
       description: s.buttons,
       focusable: false,
     })),
@@ -471,11 +475,27 @@ function Content() {
       h(DialogButton, { style: plain, onClick: () => navigate(SETTINGS_ROUTE) }, "⚙ Settings"))),
     // Recording is on but nothing has reached the buffer for a while (see STALL_HINT_SECONDS).
     s.screen_changed && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
-      "The display changed, so the recording may be frozen or squeezed. You can still save what came before. Turn Replay buffer off and on to record the new display properly.")),
+      errText("The display changed, so the recording may be frozen or squeezed.", " You can still save what came before. Turn Replay buffer off and on to record the new display properly."))),
+    // Another program is reading gamescope's screen too (Steam's Game Recording, most
+    // likely). Worded as a maybe: it's a possible cause of trouble, not a known one.
+    s.status === "running" && s.other_recorder && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
+      s.other_first
+        ? errText("Steam's Game Recording (or another recorder) was already recording when the replay buffer started, so Steam's menus may not show up in clips.", " If the buffer has trouble, try turning Steam's recording off.")
+        : errText("Steam's Game Recording (or another recorder) is also recording the screen.", " If the replay buffer has trouble, try turning Steam's recording off."))),
+    // Memory safe mode (see MEM_LOW_BYTES in main.py): only the user lifts it.
+    s.status === "running" && s.mem_locked && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
+      errText("Memory safe mode: the Deck got low on memory, so the replay won't grow past its current size and may get shorter in busy scenes.", " Save what you need, then clear this once the game has freed memory."))),
+    s.status === "running" && s.mem_locked && wide("Clear memory safe mode", async () => { setBusy(true); setState(await call("clear_memory_lock")); setBusy(false); }),
+    s.status === "running" && s.disk_short && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
+      errText(`Low space on the internal SSD: the replay buffer needs about ${sizeText(s.disk_need)}, and there's room for ${sizeText(s.disk_room)}.`, " Free up space, or pick a shorter Longest replay in Settings."))),
     s.update && s.update.available && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
       `Update available: ${s.update.latest}. Get it in Settings › Update.`)),
-    s.buffer_stalled && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
-      "Replay buffer isn't recording. Try Settings › Troubleshooting › Capture parts › Download, then restart your Deck.")),
+    // Recording is on but nothing reaches the buffer. On SteamOS older than 3.9 that's most
+    // likely the system (see MIN_STEAMOS in main.py), so that's what it says.
+    (s.buffer_stalled || s.status === "error") && s.steamos_old && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
+      errText(`Your SteamOS (${s.steamos_old}) might be too old for screen recording to work reliably.`, " Better Instant Replay is tested on SteamOS 3.9 (the October 2026 update) and newer. Updating SteamOS should fix this: Settings › System › Check for updates."))),
+    s.buffer_stalled && !s.steamos_old && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
+      errText("Replay buffer isn't recording.", " Try Settings › Troubleshooting › Capture parts › Download, then restart your Deck. If that doesn't help, run Diagnostics there, Share the report, and report the bug on GitHub (TheAntVenom/BetterInstantReplay)."))),
   );
 }
 
@@ -483,15 +503,72 @@ function Content() {
 // Settings page (full-screen route): Steam-style sidebar, one section per page
 // ------------------------------------------------------------------------- //
 
+// "Set button combo": hold any two buttons, let go, and they become the combo. The backend
+// sends what's held (combo_live) and checks the result (set_combo); B cancels.
+function recordCombo() {
+  call("record_combo", true).catch(() => {});
+  showModal(h(ComboRecorder, null)); // showModal passes closeModal
+}
+
+function ComboRecorder({ closeModal }) {
+  const [live, setLive] = useState("");
+  const [msg, setMsg] = useState("");
+  const peak = useRef([]);
+  const busy = useRef(false);
+  const finish = () => { call("record_combo", false).catch(() => {}); if (closeModal) closeModal(); };
+  useEffect(() => {
+    const l = api.addEventListener("combo_live", async (bits, name) => {
+      if (busy.current) return;
+      setLive(name || "");
+      if (bits.length) {
+        if (bits.length >= peak.current.length) peak.current = bits;
+        return;
+      }
+      const got = peak.current;
+      peak.current = [];
+      if (!got.length) return;
+      if (got.length === 1) { setMsg("Hold two buttons at the same time."); return; }
+      if (got.length > 2) { setMsg("Only two buttons, please."); return; }
+      busy.current = true;
+      let r;
+      try { r = await call("set_combo", got); } catch (e) { r = { ok: false, error: String(e) }; }
+      busy.current = false;
+      if (r && r.ok) {
+        if (r.state) setState(r.state);
+        toast("Button combo set", `${r.name}${r.note ? `. ${r.note}` : ""}`, 6000);
+        finish();
+      } else {
+        setMsg((r && r.error) || "Couldn't set that combo.");
+        call("record_combo", true).catch(() => {});
+      }
+    });
+    return () => { api.removeEventListener("combo_live", l); call("record_combo", false).catch(() => {}); };
+  }, []);
+  const Root = DFL.ModalRoot;
+  const body = h("div", { style: { display: "flex", flexDirection: "column", gap: "14px", padding: "8px 4px" } },
+    h("div", { style: { fontSize: "20px", fontWeight: "bold" } }, "Set button combo"),
+    h("div", null, "Hold the two buttons you want, then let go. Steam + a button, or two back buttons, work best."),
+    h("div", { style: { fontSize: "22px", minHeight: "30px", color: "#1a9fff" } }, live || "…"),
+    msg && h("div", { style: { color: "#ff8a80" } }, msg),
+    h("div", { style: { color: "#8b929a", fontSize: "13px" } }, "B cancels."));
+  return Root
+    ? h(Root, { onCancel: finish, closeModal: finish }, body)
+    : h(ConfirmModal, { strTitle: "Set button combo", bAlertDialog: true, strOKButtonText: "Cancel", onOK: finish, onCancel: finish }, body);
+}
+
 function ShortcutSettings({ s, set }) {
   const st = s.settings;
+  // The combo's entry gets a new value each time "Set button combo…" is picked, so the
+  // dropdown goes back to showing the combo instead of staying on "Set button combo…".
+  const [pick, setPick] = useState(0);
   return h(React.Fragment, null,
+    // Two choices: the combo in use, and setting a new one (which then takes its place).
     h(DropdownItem, {
       label: "Button combo",
-      description: "Hold it in a game to save a replay. The longer you hold, the longer the clip.",
-      rgOptions: Object.entries(COMBOS).map(([k, c]) => ({ data: k, label: c.label })),
-      selectedOption: st.combo,
-      onChange: (o) => set({ combo: o.data }),
+      description: `Hold it in a game to save a replay. The longer you hold, the longer the clip.${s.combo_note ? ` ${s.combo_note}` : ""}`,
+      rgOptions: [{ data: `current${pick}`, label: s.combo_name || "Steam + R2" }, { data: "set", label: "Set button combo…" }],
+      selectedOption: `current${pick}`,
+      onChange: (o) => { if (o.data === "set") { setPick(pick + 1); recordCombo(); } },
     }),
     h(DropdownItem, {
       label: "Tick every",
@@ -527,27 +604,64 @@ function RecordingSettings({ s, set }) {
       onChange: (o) => set({ save_dir: o.data }),
     }),
     h(DropdownItem, {
+      label: "Video quality",
+      description: qualityNote(s),
+      rgOptions: QUALITY_OPTIONS.map(([v, label]) => ({ data: v, label })),
+      selectedOption: st.video_bitrate_kbps,
+      onChange: (o) => set({ video_bitrate_kbps: o.data }),
+    }),
+    h(DropdownItem, {
       label: "Longest replay",
-      // Over 10 minutes the buffer is written to the SSD nonstop: say so, in red.
-      // With how much space it takes right now, when recording.
-      description: st.buffer_minutes > 10
-        ? h("span", null,
-            h("span", { style: { color: "#ff6b6b" } }, "Buffer on internal SSD"),
-            s.buffer_bytes > 0 ? ` (currently ${sizeText(s.buffer_bytes)})` : "",
-            " · not recommended: recording to it nonstop wears out the SSD")
-        : `Buffer in RAM${s.buffer_bytes > 0 ? ` (currently ${sizeText(s.buffer_bytes)})` : ""}`,
+      description: bufferWhere(s),
       rgOptions: BUFFER_OPTIONS.map((v) => ({ data: v, label: `${v} min` })),
       selectedOption: st.buffer_minutes,
       onChange: (o) => set({ buffer_minutes: o.data }),
     }),
-    h(DropdownItem, {
-      label: "Video quality",
-      description: "Higher looks better and makes bigger files.",
-      rgOptions: BITRATE_OPTIONS.map((v) => ({ data: v, label: `${v / 1000} Mbps` })),
-      selectedOption: st.video_bitrate_kbps,
-      onChange: (o) => set({ video_bitrate_kbps: o.data }),
+    !st.buffer_on_ssd && h(DropdownItem, {
+      label: "RAM limit for the buffer",
+      description: "The largest buffer estimate kept in RAM. More leaves less memory for games.",
+      rgOptions: RAM_MAX_OPTIONS.map((v) => ({ data: v, label: `${v.toFixed(1)} GB` })),
+      selectedOption: st.ram_max_gb ?? 1.5,
+      onChange: (o) => set({ ram_max_gb: o.data }),
+    }),
+    h(ToggleField, {
+      label: "Always buffer on internal SSD",
+      description: "Frees the RAM for games, but writes to the SSD nonstop. When off, the buffer goes in RAM if its estimate is within the RAM limit above; bigger buffers go on the SSD anyway.",
+      checked: !!st.buffer_on_ssd,
+      onChange: (v) => set({ buffer_on_ssd: v }),
     }),
   );
+}
+
+// Under Longest replay: where the buffer goes (see _buffer_plan in main.py) and why, with
+// how much space it takes. On the SSD it's written to nonstop: said in red.
+function bufferWhere(s) {
+  const p = s.plan || {};
+  const gb = (b) => `${Math.max(0.1, b / 1024 ** 3).toFixed(1)} GB`;
+  const est = `(estimate: ${gb(p.bytes || 0)})`;
+  const now = s.buffer_bytes > 0 ? ` (currently ${sizeText(s.buffer_bytes)})` : "";
+  const short = s.disk_need > s.disk_room
+    ? h("span", { style: { color: "#ff6b6b" } }, ` · not enough space: needs about ${sizeText(s.disk_need)}, room for ${sizeText(s.disk_room)}`)
+    : "";
+  if (p.ram !== false) return `Buffer in RAM ${est}${now}`;
+  // On the SSD, always the warning first, then why it's there.
+  const why = p.why === "forced"
+    ? " · because Always buffer on internal SSD is on."
+    : p.why === "size"
+      ? ` · more than the RAM limit (${gb(p.ram_max || 0)}) at this length, quality and screen size (${(p.size || "").replace("x", "×")}). A shorter replay, lower quality or higher RAM limit keeps it in RAM.`
+      : "";
+  return h("span", null,
+    h("span", { style: { color: "#ff6b6b" } }, "Buffer on internal SSD: not recommended, recording to it nonstop wears out the SSD"),
+    ` ${est}${now}${why}`, short);
+}
+
+// Under Video quality: the bitrate it means here, and on bigger screens (docked).
+function qualityNote(s) {
+  const p = s.plan || {};
+  const at = s.quality_at || {};
+  const here = p.kbps ? `${p.kbps / 1000} Mbps at ${(p.size || "1280x800").replace("x", "×")}` : "";
+  const docked = ["1080p", "1440p", "4K"].filter((k) => at[k]).map((k) => `${at[k] / 1000} Mbps at ${k}`).join(", ");
+  return `${here}${here ? ". " : ""}Bigger screens (docked) get more automatically${docked ? `: ${docked}` : ""}. Higher looks better and makes bigger files.`;
 }
 
 function AudioSettings({ s, set }) {
@@ -624,6 +738,27 @@ function TroubleshootingSettings({ s }) {
     try { out = await call("diagnostics"); } catch (e) { out = `Diagnostics failed: ${e}`; }
     if (mounted.current) setDiag(out);
   };
+  // Capture test: tries a few ways of reading the screen, then shows the report with the
+  // results in it, ready to Share.
+  const [testing, setTesting] = useState(false);
+  const [prog, setProg] = useState(null); // { i, n, name }: the way being tried
+  useEffect(() => {
+    const l = api.addEventListener("capture_test_progress", (i, n, name) => {
+      if (mounted.current) setProg({ i, n, name });
+    });
+    return () => api.removeEventListener("capture_test_progress", l);
+  }, []);
+  const runTest = async () => {
+    setTesting(true);
+    setProg(null);
+    let r;
+    try { r = await call("capture_test"); } catch (e) { r = { ok: false, summary: String(e) }; }
+    if (!(r && r.busy)) toast("Capture test", (r && r.summary) || "Done", 5000);
+    if (!mounted.current) return;
+    setTesting(false);
+    setProg(null);
+    if (!(r && r.busy)) await runDiag();
+  };
   const download = async () => {
     const res = await call("download_gstreamer");
     setState(res);
@@ -632,7 +767,22 @@ function TroubleshootingSettings({ s }) {
   };
   return h(React.Fragment, null,
     h(Field, { label: "Diagnostics", description: "Checks the capture engine, encoder, audio and storage." },
-      h(DialogButton, { style: { minWidth: "160px" }, onClick: runDiag }, "Run")),
+      h(DialogButton, { style: { minWidth: "160px", width: "160px" }, onClick: runDiag }, "Run")),
+    h(Field, {
+      label: "Capture test",
+      // While testing, a bar keeps moving: gamescope only sends the screen when something on
+      // it changes, so a still screen would leave the test waiting for frames.
+      description: testing
+        ? h("div", null,
+            prog ? `Trying way ${prog.i} of ${prog.n}: ${prog.name}` : "Starting…",
+            h("style", null, `@keyframes bir-sweep { from { transform: translateX(-100%); } to { transform: translateX(400%); } }`),
+            h("div", { style: { position: "relative", overflow: "hidden", height: "4px", borderRadius: "2px", background: "#2a2f38", marginTop: "6px" } },
+              h("div", { style: { position: "absolute", left: 0, top: 0, bottom: 0, width: prog ? `${(100 * prog.i) / prog.n}%` : "0%", background: "#3d4450", transition: "width 0.3s" } }),
+              h("div", { style: { position: "absolute", left: 0, top: 0, bottom: 0, width: "25%", background: "#1a9fff", animation: "bir-sweep 1.2s linear infinite" } })))
+        : "Tries a few ways of reading the screen, for when the buffer stays empty. Takes up to a minute; the replay buffer stops meanwhile (what it held is lost) and starts again after. The results show up in the report below.",
+    },
+      h(DialogButton, { style: { minWidth: "160px", width: "160px" }, disabled: testing, onClick: runTest },
+        testing ? (prog ? `Testing ${prog.i} of ${prog.n}…` : "Testing…") : "Run")),
     h(Field, {
       label: "Capture parts",
       description: s.downloading
@@ -641,7 +791,7 @@ function TroubleshootingSettings({ s }) {
           ? `${s.last_download.ok ? "Installed" : "Download failed"}: ${s.last_download.message}`
           : "Downloads the full GStreamer capture engine.",
     },
-      h(DialogButton, { style: { minWidth: "160px" }, disabled: !!s.downloading, onClick: download },
+      h(DialogButton, { style: { minWidth: "160px", width: "160px" }, disabled: !!s.downloading, onClick: download },
         s.downloading ? "Downloading…" : "Download")),
     // The report: one block per section. Each block takes controller focus (up/down moves
     // through them and scrolls the page; A copies that section), and the text can be
@@ -650,13 +800,20 @@ function TroubleshootingSettings({ s }) {
       label: "Report",
       description: diag === "Checking…" ? "" : "Up/down moves through the sections, A copies one. The text can also be selected and copied by hand.",
     },
-      diag !== "Checking…" && h(DialogButton, {
-        style: { minWidth: "160px" },
-        onClick: async () => {
-          const ok = await copyText(diag, diagEl.current && diagEl.current.ownerDocument);
-          toast("Diagnostics", ok ? "Copied the whole report" : "Couldn't copy here: select the text instead", 3000);
-        },
-      }, "Copy all")),
+      // The two buttons together take exactly the width of the Run and Download buttons
+      // above (160px), keeping the normal button height.
+      diag !== "Checking…" && h("div", { style: { display: "flex", gap: "6px", width: "160px" } },
+        h(DialogButton, {
+          style: { flex: "1 1 0", minWidth: 0, paddingLeft: "4px", paddingRight: "4px" },
+          onClick: async () => {
+            const ok = await copyText(diag, diagEl.current && diagEl.current.ownerDocument);
+            toast("Diagnostics", ok ? "Copied the whole report" : "Couldn't copy here: select the text instead", 3000);
+          },
+        }, "Copy all"),
+        h(DialogButton, {
+          style: { flex: "1 1 0", minWidth: 0, paddingLeft: "4px", paddingRight: "4px" },
+          onClick: () => shareReport(diag),
+        }, "Share"))),
     diag && h("div", { ref: diagEl, style: { display: "flex", flexDirection: "column", gap: "10px", margin: "8px 0 16px" } },
       diag.split("\n\n").map((sec, i) => {
         const [title, ...rest] = sec.split("\n");
@@ -1036,7 +1193,7 @@ function QrCode({ rows, size }) {
     h("path", { d, fill: "#000" }));
 }
 
-function ShareBody({ info }) {
+function ShareBody({ info, report, shot }) {
   const [st, setSt] = useState({ state: "waiting", progress: 0 });
   useEffect(() => {
     let alive = true;
@@ -1049,7 +1206,18 @@ function ShareBody({ info }) {
     return () => { alive = false; clearInterval(iv); call("stop_share").catch(() => {}); };
   }, []);
   const closed = st.state === "closed";
-  const line = {
+  const line = report ? {
+    waiting: "Scan the QR code, or type the link into a browser on a PC or phone. Keep this open while you copy the report.",
+    opened: "Link opened. Copy or download the report there.",
+    done: "Downloaded. You can close this.",
+    closed: `Sharing stopped${st.reason ? `: ${st.reason}` : ""}. Press Share again for a new code.`,
+  }[st.state === "downloading" ? "opened" : st.state] || "" : shot ? {
+    waiting: "Scan the QR code, or type the link into a browser. Keep this open until the picture is saved.",
+    opened: "Link opened. Press and hold the picture there to save it, or tap Download.",
+    downloading: "Sending…",
+    done: "Sent. You can close this.",
+    closed: `Sharing stopped${st.reason ? `: ${st.reason}` : ""}. Press Share again for a new code.`,
+  }[st.state] || "" : {
     waiting: "Scan the QR code, or type the link into a browser. Keep this open until the download finishes.",
     opened: "Link opened. Tap Download there.",
     downloading: `Downloading… ${Math.round((st.progress || 0) * 100)}%`,
@@ -1060,19 +1228,47 @@ function ShareBody({ info }) {
   return h("div", { style: { display: "flex", gap: "20px", alignItems: "center" } },
     h("div", { style: { flex: "none", opacity: closed ? 0.15 : 1 } }, h(QrCode, { rows: info.qr, size: 220 })),
     h("div", { style: { display: "flex", flexDirection: "column", gap: "10px", minWidth: 0 } },
-      h("div", { style: { fontWeight: "bold", wordBreak: "break-word" } }, info.name),
-      h("div", { style: small }, sizeText(info.size)),
+      // Name and size; for a screenshot, a small preview of it beside them (small, so the
+      // pop-up keeps its height: the QR code already sets it).
+      h("div", { style: { display: "flex", gap: "12px", alignItems: "center", minWidth: 0 } },
+        shot && info.preview && h("img", { src: info.preview, style: { flex: "none", display: "block", width: "128px", height: "80px", objectFit: "contain", borderRadius: "4px", background: "#000" } }),
+        h("div", { style: { display: "flex", flexDirection: "column", gap: "4px", minWidth: 0 } },
+          h("div", { style: { fontWeight: "bold", wordBreak: "break-word" } }, info.name),
+          !report && h("div", { style: small }, sizeText(info.size)))),
       h("div", { style: { color: st.state === "done" ? "#59bf40" : "#dcdedf" } }, line),
       h("div", { style: { ...small, wordBreak: "break-all" } }, info.url),
       h("div", { style: small },
         "The other device needs to be on the same WiFi as your Deck. Some networks, like public, school or guest WiFi, don't let devices reach each other.")));
 }
 
-async function shareClip(clip) {
+// Share: first asks what to send, the clip (the default) or a screenshot of the frame the
+// player is paused on (at t seconds), then shows the QR code for it.
+async function shareClip(clip, t) {
   const resume = modalPause();
+  const what = await new Promise((done) => {
+    let handle = null;
+    let used = false;
+    const pick = (choice) => () => {
+      if (used) return;
+      used = true;
+      try { if (handle && handle.Close) handle.Close(); } catch (e) { /* already closed */ }
+      done(choice);
+    };
+    handle = showModal(h(ConfirmModal, {
+      strTitle: "Share",
+      strDescription: `Share the video clip, or a screenshot of the picture it's paused on (at ${fmt(t || 0)})?`,
+      strOKButtonText: "Video",
+      strMiddleButtonText: "Screenshot",
+      strCancelButtonText: "Cancel",
+      onOK: pick("video"),
+      onMiddleButton: pick("shot"),
+      onCancel: pick(null),
+    }, h(OnGone, { fn: pick(null) })));
+  });
+  if (!what) { resume(); return; }
   let r;
   try {
-    r = await call("share_clip", clip.path);
+    r = what === "shot" ? await call("share_screenshot", clip.path, t || 0) : await call("share_clip", clip.path);
   } catch (e) {
     r = { ok: false, error: String(e) };
   }
@@ -1084,12 +1280,36 @@ async function shareClip(clip) {
   }
   const stop = () => call("stop_share").catch(() => {});
   showModal(h(ConfirmModal, {
-    strTitle: "Share over WiFi",
+    strTitle: what === "shot" ? "Share screenshot over WiFi" : "Share over WiFi",
     bAlertDialog: true,
     strOKButtonText: "Stop sharing",
     onOK: stop,
     onCancel: stop,
-  }, h(React.Fragment, null, h(ShareBody, { info: r }), h(OnGone, { fn: resume }))));
+  }, h(React.Fragment, null, h(ShareBody, { info: r, shot: what === "shot" }), h(OnGone, { fn: resume }))));
+}
+
+// Shares the diagnostics report the same way, as a page with each section, Copy all and a
+// text download: the easy way to get it onto a PC.
+async function shareReport(text) {
+  let r;
+  try {
+    r = await call("share_report", text);
+  } catch (e) {
+    r = { ok: false, error: String(e) };
+  }
+  if (!r || !r.ok) {
+    if (r && r.error === "no_network") toast("Can't share", "Connect your Deck to WiFi first.", 5000);
+    else toast("Can't share", (r && r.error) || "Unknown error", 5000);
+    return;
+  }
+  const stop = () => call("stop_share").catch(() => {});
+  showModal(h(ConfirmModal, {
+    strTitle: "Share report over WiFi",
+    bAlertDialog: true,
+    strOKButtonText: "Stop sharing",
+    onOK: stop,
+    onCancel: stop,
+  }, h(ShareBody, { info: r, report: true })));
 }
 
 function TrashIcon() {
@@ -1358,6 +1578,7 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
   const OK_BUTTON = (DFL.GamepadButton && DFL.GamepadButton.OK) || 1;
   const isOK = (e) => !(e && e.detail && e.detail.button !== undefined) || e.detail.button === OK_BUTTON;
   const skipProps = (d) => ({
+    ok: d < 0 ? `Back ${-d} s` : `Forward ${d} s`,
     onClick: () => { if (Date.now() < noClickUntil.current) return; seek(d); },
     onButtonDown: (e) => { if (isOK(e)) startHold(d); },
     onButtonUp: (e) => { if (isOK(e)) stopHold(); },
@@ -1401,7 +1622,12 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
     }
     return out;
   };
-  const pbtn = (props, label) => btn(guard(props), label);
+  // ok: what A does, shown next to A in Steam's bottom bar (instead of "Select"). While the
+  // full-screen controls are hidden, A only brings them back.
+  const pbtn = ({ ok, ...props }, label) => {
+    const what = full && hidden ? "Show controls" : ok;
+    return btn(guard(what ? { ...props, onOKActionDescription: what } : props), label);
+  };
 
   const enterFull = () => {
     fullRef.current = true;
@@ -1600,11 +1826,13 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
 
   const nextMode = { game: "mic", mic: "both", both: "game" };
   const modeLabel = { game: "Game", mic: "Mic", both: "Both" };
-  const audioBtn = hasMic && pbtn({ onClick: () => setMode(nextMode[mode]), style: { width: "84px" } },
+  const audioBtn = hasMic && pbtn({ ok: `Audio: ${modeLabel[nextMode[mode]]}`, onClick: () => setMode(nextMode[mode]), style: { width: "84px" } },
     h("span", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "4px", height: "22px" } },
       h("svg", { viewBox: "0 0 24 24", width: "18", height: "18", fill: "currentColor", style: { flex: "none" } }, h("path", { d: ICON_SPEAKER })),
       modeLabel[mode]));
-  const fullBtn = pbtn({ onClick: () => (full ? exitFull() : enterFull()), style: { width: "44px", padding: "6px 0" } },
+  const fullBtn = pbtn({
+    // In full screen B already says "Exit full screen": not the same words twice in the bar.
+    ok: full ? "Select" : "Full screen", onClick: () => (full ? exitFull() : enterFull()), style: { width: "44px", padding: "6px 0" } },
     h(SvgIcon, { d: full ? ICON_UNFULL : ICON_FULL }));
   const canRecycle = !trim && !editing && !full && !clip.recycled;
   const timeEl = h("div", { className: "bir-time" }, `${clock(time)} / ${clock(dur)}`);
@@ -1689,11 +1917,12 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
       // line, buttons first from the left, instead of squeezing the labels.
       h(Focusable, { className: "bir-row", "flow-children": "horizontal" },
       h("div", { className: "bir-side", ref: leftEl },
-      pbtn({ onClick: () => { playSel.current = false; toggle(); }, autoFocus: true, style: { width: "44px", padding: "6px 0" } },
+      pbtn({ ok: paused ? "Play" : "Pause", onClick: () => { playSel.current = false; toggle(); }, autoFocus: true, style: { width: "44px", padding: "6px 0" } },
         h(SvgIcon, { d: paused ? ICON_PLAY : ICON_PAUSE })),
       // Loop: the same button background either way; the icon is blue when on, grey when off
       // (like the favorite star's gold / grey).
       pbtn({
+        ok: looping ? "Loop off" : "Loop on",
         onClick: () => { loopPref = !looping; setLooping(!looping); },
         style: { width: "44px", padding: "6px 0", color: looping ? "#1a9fff" : "#8b929a" },
       }, h(SvgIcon, { d: ICON_LOOP })),
@@ -1708,6 +1937,7 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
       h("div", { className: "bir-side bir-right", ref: rightEl },
       fullBtn,
       !trim && !editing && !full && !clip.recycled && pbtn({
+        ok: clip.favorite ? "Unfavorite" : "Favorite",
         style: { width: "44px", padding: "6px 0", fontSize: "20px", color: clip.favorite ? "#ffc82c" : "#8b929a" },
         onClick: async () => {
           const x = v();
@@ -1716,28 +1946,33 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
           if (c) { resume.current = at; onChanged(c); }
         },
       }, "★"), // gold when it's a favorite, grey when not
-      trim && pbtn({ onClick: playSelection }, "▶ Play selection"),
+      trim && pbtn({ ok: "Play selection", onClick: playSelection }, "▶ Play selection"),
       !trim && !editing && !full && !clip.recycled && pbtn({
         disabled: !!trimBusy,
+        ok: "Trim",
         onClick: enterTrim,
         style: { width: "44px", padding: "6px 0", fontSize: "18px" },
       }, trimBusy ? "…" : "✂"),
       !trim && !editing && !full && !clip.recycled && pbtn({
-        onClick: enterEdit, style: { width: "44px", padding: "6px 0", fontSize: "18px" },
+        ok: "Edit", onClick: enterEdit, style: { width: "44px", padding: "6px 0", fontSize: "18px" },
       }, "✎"),
       !trim && !editing && !full && !clip.recycled && pbtn({
-        onClick: () => shareClip(clip), style: { width: "44px", padding: "6px 0" },
+        ok: "Share",
+        onClick: () => { const x = v(); shareClip(clip, x ? x.currentTime : 0); },
+        style: { width: "44px", padding: "6px 0" },
       }, h(ShareIcon, null)),
       // Outside the bin, X recycles (see the controls above). In the bin: Restore, and Delete for good.
       !trim && !editing && !full && clip.recycled && pbtn({
+        ok: "Restore",
         onClick: () => restoreClip(clip, { before: unload, done: onDeleted }),
       }, "Restore"),
       !trim && !editing && !full && clip.recycled && pbtn({
+        ok: "Delete for good",
         onClick: () => confirmDelete(clip, { before: unload, done: onDeleted }),
         style: { width: "44px", padding: "6px 0" },
       }, h(TrashIcon, null)),
-      !trim && !editing && !full && pbtn({ onClick: onClose }, "Close"),
-      editing && pbtn({ onClick: rename }, "Rename"),
+      !trim && !editing && !full && pbtn({ ok: "Close", onClick: onClose }, "Close"),
+      editing && pbtn({ ok: "Rename", onClick: rename }, "Rename"),
       // "Thumbnail: …" sits right above the two buttons it's about.
       editing && h("div", { className: "bir-group" },
         h("div", { className: "bir-caption" },
@@ -1745,27 +1980,29 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
         h("div", { className: "bir-row" },
           // Set picks the current frame; once one is set, the same button undoes it.
           pbtn({
+            ok: clip.thumb != null ? "Undo thumbnail" : "Set thumbnail",
             style: { width: "150px" },
             onClick: () => { if (clip.thumb != null) return setThumb(null); const x = v(); if (x) setThumb(x.currentTime); },
           }, clip.thumb != null ? "Undo thumbnail" : "Set thumbnail"))),
-      editing && pbtn({ onClick: exitEdit }, "Exit"),
+      editing && pbtn({ ok: "Exit edit", onClick: exitEdit }, "Exit"),
       ),
       wrapped && timeEl,
       ),
       // Row 2 (Trim mode): move the selection's edges, then save.
       trim && h(Focusable, { className: "bir-row", "flow-children": "horizontal" },
         h("div", { className: "bir-side" },
-        pbtn({ onClick: startHere }, "Start: Set"),
-        pbtn({ onClick: endHere }, "End: Set"),
+        pbtn({ ok: "Set start here", onClick: startHere }, "Start: Set"),
+        pbtn({ ok: "Set end here", onClick: endHere }, "End: Set"),
         ),
         h("div", { className: "bir-spacer" }),
         h("div", { className: "bir-side bir-right" },
         pbtn({
+          ok: discard ? "Keep original" : "Discard original",
           onClick: () => setDiscard(!discard),
           style: { width: "150px", fontSize: "13px", color: discard ? "#ff8a80" : undefined },
         }, `${discard ? "☑" : "☐"} Discard original`),
-        pbtn({ onClick: saveTrim, disabled: !!trimBusy, style: { width: "68px", padding: "6px 6px" } }, trimBusy === "Saving…" ? "Saving…" : "Save"),
-        pbtn({ onClick: exitTrim, disabled: trimBusy === "Saving…" }, "Exit"),
+        pbtn({ ok: "Save trim", onClick: saveTrim, disabled: !!trimBusy, style: { width: "68px", padding: "6px 6px" } }, trimBusy === "Saving…" ? "Saving…" : "Save"),
+        pbtn({ ok: "Exit trim", onClick: exitTrim, disabled: trimBusy === "Saving…" }, "Exit"),
         ),
       ),
     ),
@@ -1971,10 +2208,20 @@ function Icon() {
 // ------------------------------------------------------------------------- //
 
 export default function () {
-  refreshState();
+  refreshState().then(() => {
+    // e.g. 0.6.6's Steam + Start, replaced by the default (see _load_settings in main.py).
+    const note = S("combo_notice", "");
+    if (note) { toast("Button combo changed", note, 10000); call("set_settings", { combo_notice: "" }).catch(() => {}); }
+  });
   const statusListener = api.addEventListener("status", (s) => setState(s));
   const screenListener = api.addEventListener("screen_changed", () => {
     toast("Display changed", "Turn Replay buffer off and on", 8000);
+  });
+  const memListener = api.addEventListener("low_memory", () => {
+    toast("Low memory", "Replay won't grow and may get shorter. Save now to keep it all.", 8000);
+  });
+  const diskListener = api.addEventListener("low_disk", (need, room) => {
+    toast("Low disk space", `Replay buffer needs about ${need}, room for ${room}`, 8000);
   });
   try {
     api.routerHook.addRoute(CLIPS_ROUTE, ClipsPage, { exact: true });
@@ -2011,6 +2258,8 @@ export default function () {
       try { api.routerHook.removeRoute(SETTINGS_ROUTE); } catch (e) { /* ignore */ }
       api.removeEventListener("status", statusListener);
       api.removeEventListener("screen_changed", screenListener);
+      api.removeEventListener("low_memory", memListener);
+      api.removeEventListener("low_disk", diskListener);
       api.removeEventListener("combo", comboListener);
       if (hold) { clearInterval(hold.timer); hold = null; setHomeButtons(true); }
     },
