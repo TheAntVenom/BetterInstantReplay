@@ -476,6 +476,13 @@ function Content() {
     // Recording is on but nothing has reached the buffer for a while (see STALL_HINT_SECONDS).
     s.screen_changed && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
       errText("The display changed, so the recording may be frozen or squeezed.", " You can still save what came before. Turn Replay buffer off and on to record the new display properly."))),
+    // Where the buffer will go once restarted at the new size, when that changes (see
+    // _screen_move in main.py): to the SSD is a problem (red), back to RAM is good news.
+    s.screen_changed && s.screen_move && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
+      s.screen_move.to === "ssd"
+        ? errText(`At ${s.screen_move.size.replace("x", "×")} the buffer needs about ${gbText(s.screen_move.bytes)}, more than your ${gbText(s.screen_move.ram_max)} RAM limit, so it will move to the internal SSD after the restart.`,
+            " A shorter replay, lower quality or higher RAM limit keeps it in RAM.")
+        : `At ${s.screen_move.size.replace("x", "×")} the buffer needs about ${gbText(s.screen_move.bytes)}, within your ${gbText(s.screen_move.ram_max)} RAM limit, so it will move back to RAM after the restart.`)),
     // Another program is reading gamescope's screen too (Steam's Game Recording, most
     // likely). Worded as a maybe: it's a possible cause of trouble, not a known one.
     s.status === "running" && s.other_recorder && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
@@ -637,7 +644,7 @@ function RecordingSettings({ s, set }) {
 // how much space it takes. On the SSD it's written to nonstop: said in red.
 function bufferWhere(s) {
   const p = s.plan || {};
-  const gb = (b) => `${Math.max(0.1, b / 1024 ** 3).toFixed(1)} GB`;
+  const gb = gbText;
   const est = `(estimate: ${gb(p.bytes || 0)})`;
   const now = s.buffer_bytes > 0 ? ` (currently ${sizeText(s.buffer_bytes)})` : "";
   const short = s.disk_need > s.disk_room
@@ -1068,6 +1075,11 @@ async function restoreClip(clip, after) {
   } else if (!(r && r.busy)) {
     toast("Clip not restored", (r && r.error) || "Unknown error", 5000);
   }
+}
+
+// Sizes in GB with one decimal, like the RAM limit's options ("2.1 GB", "0.8 GB").
+function gbText(bytes) {
+  return `${Math.max(0.1, bytes / 1024 ** 3).toFixed(1)} GB`;
 }
 
 function sizeText(bytes) {

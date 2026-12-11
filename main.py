@@ -2101,6 +2101,7 @@ class Plugin:
     screen_base = None  # its sizes once the capture is going; a change means a new display
     screen_now = None
     screen_changed: bool = False  # the display changed: the picture froze or got squeezed
+    screen_new = None  # the new display's size (w, h), when known
     other_readers: list = []  # other programs reading gamescope's screen (Steam's Game Recording, most likely)
     other_first: bool = False  # one was already reading it when this capture started
     screen_why: str = ""
@@ -2278,9 +2279,10 @@ class Plugin:
         return None
 
     @staticmethod
-    def _video_kbps() -> int:
-        """The video bitrate a capture uses now: the quality level at the capture's size."""
-        w, h = Plugin.capture_size
+    def _video_kbps(size: tuple[int, int] | None = None) -> int:
+        """The video bitrate a capture uses now (or would at `size`): the quality level at
+        the capture's size."""
+        w, h = size or Plugin.capture_size
         return scaled_kbps(int(Plugin.settings.get("video_bitrate_kbps", 8000)), w, h)
 
     @staticmethod
@@ -2288,18 +2290,31 @@ class Plugin:
         st = Plugin.settings
         return int(bool(st.get("record_audio", True))) + int(bool(st.get("record_mic", False)))
 
-    def _buffer_plan(self) -> dict:
+    def _buffer_plan(self, size: tuple[int, int] | None = None) -> dict:
         """Where the buffer goes and why: RAM, unless the user chose the SSD, or it's expected
-        to take more than the user's RAM limit (ram_max_gb) at this length, quality and size."""
+        to take more than the user's RAM limit (ram_max_gb) at this length, quality and size
+        (the capture's, or `size`)."""
+        size = size or Plugin.capture_size
         ram_max = int(ram_max_gb(Plugin.settings.get("ram_max_gb")) * 1024 ** 3)
         minutes = int(Plugin.settings.get("buffer_minutes", 10))
-        kbps = self._video_kbps()
+        kbps = self._video_kbps(size)
         total = (kbps + AUDIO_KBPS * self._audio_tracks_planned()) * 1000 / 8 * minutes * 60
         why = ("forced" if Plugin.settings.get("buffer_on_ssd", False)
                else "size" if total > ram_max
                else "" if Path("/dev/shm").is_dir() else "no_ram")
         return {"minutes": minutes, "kbps": kbps, "bytes": int(total), "ram": not why, "why": why,
-                "size": "x".join(map(str, Plugin.capture_size)), "ram_max": ram_max}
+                "size": "x".join(map(str, size)), "ram_max": ram_max}
+
+    def _screen_move(self) -> dict | None:
+        """After the display changed: where the buffer would go once restarted at the new
+        size, if that's not where it is now (the panel says so under the display hint).
+        None when the new size isn't known or nothing would move."""
+        if not Plugin.screen_changed or not Plugin.screen_new or not Plugin.buffer_dir:
+            return None
+        plan = self._buffer_plan(Plugin.screen_new)
+        if plan["ram"] == self._ram_buffer() or plan["why"] == "no_ram":
+            return None
+        return {"to": "ram" if plan["ram"] else "ssd", "size": plan["size"], "bytes": plan["bytes"], "ram_max": plan["ram_max"]}
 
     def _choose_buffer_dir(self) -> Path:
         if self._buffer_plan()["ram"]:
@@ -2459,7 +2474,7 @@ class Plugin:
         older pipewiresrc). Nothing found: leave the choice to PipeWire, as before."""
         Plugin.screen_src = "pipewiresrc"
         Plugin.screen_node_id = Plugin.screen_base = Plugin.screen_now = Plugin.caps_first = None
-        Plugin.screen_changed, Plugin.screen_why = False, ""
+        Plugin.screen_changed, Plugin.screen_why, Plugin.screen_new = False, "", None
         Plugin.other_readers, Plugin.other_first = [], False
         rc, out = await run_cmd(["pw-dump"], env, timeout=10)
         nodes = screen_nodes(out) if rc == 0 else []
@@ -2509,6 +2524,7 @@ class Plugin:
             Plugin.caps_first = Plugin.caps_first or sizes_seen[0]
             other = [z for z in sizes_seen if z != Plugin.caps_first]
             if other:
+                Plugin.screen_new = other[-1]
                 await self._screen_changed(f"{Plugin.caps_first[0]}x{Plugin.caps_first[1]} -> {other[-1][0]}x{other[-1][1]}")
                 return
         # 2. What PipeWire says gamescope's screen is.
@@ -2529,6 +2545,8 @@ class Plugin:
                 Plugin.screen_base = sizes
             return
         if sizes is None or (sizes and sizes != Plugin.screen_base):
+            new = sizes - Plugin.screen_base if sizes else set()
+            Plugin.screen_new = next(iter(new)) if len(new) == 1 else None
             await self._screen_changed(f"PipeWire: {Plugin.screen_base} -> {sizes}")
 
     async def _screen_changed(self, why: str):
@@ -3673,6 +3691,7 @@ class Plugin:
             "buffered_seconds": round(buffered),
             "buffer_bytes": self._buffer_bytes(),
             "screen_changed": Plugin.screen_changed,
+            "screen_move": self._screen_move(),
             "other_recorder": bool(Plugin.other_readers),
             "other_first": bool(Plugin.other_readers) and Plugin.other_first,
             "buffer_stalled": Plugin.empty_since is not None and time.time() - Plugin.empty_since >= STALL_HINT_SECONDS,
