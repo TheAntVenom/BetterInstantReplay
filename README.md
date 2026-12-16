@@ -16,6 +16,8 @@ Better Instant Replay keeps the last few minutes of your game in memory, so you
 can save something after it happens. Nothing to start beforehand, nothing to
 edit afterwards, and no noticeable hit to performance.
 
+<img src="docs/clips-library.jpg" alt="The Clips page: a grid of saved clips with thumbnails, names, lengths and favorites">
+
 ## Looking for a better way to record on the Steam Deck?
 
 If Steam's built-in Game Recording isn't working well for you, Better Instant
@@ -33,6 +35,19 @@ the last three minutes. The tick speed and length are up to you.
 
 **Tap quick save.** Open the quick access menu, set a length with **−** and
 **+**, and press it. Handy when the moment has passed and you want an exact length.
+
+## After you save
+
+<table>
+<tr>
+<td width="50%"><img src="docs/trim-editor.jpg" alt="Trimming a GoldenEye clip on the Deck, with start and end points set"></td>
+<td width="50%"><img src="docs/share-over-wifi.jpg" alt="The Share over WiFi pop-up with a QR code and a link"></td>
+</tr>
+<tr>
+<td><b>Trim it on the Deck.</b> Set a start and an end, then save. No re-encoding, so no quality lost.</td>
+<td><b>Send it to your phone.</b> Scan the code and it downloads. No cables, accounts or uploads.</td>
+</tr>
+</table>
 
 ## What you get
 
@@ -92,7 +107,8 @@ always kept.
 <summary><b>Technical details</b></summary>
 
 The backend (`main.py`) keeps a rolling buffer of 2-second MPEG-TS segments in
-RAM (`/dev/shm`), or on internal storage for buffers over 10 minutes. Saving
+RAM (`/dev/shm`), or on internal storage when its estimated size is over the
+RAM limit. Saving
 joins the segments into an `.mp4` with `ffmpeg -c copy`, without re-encoding.
 
 Capture uses gamescope's PipeWire screen node, encoded on the GPU: either all
