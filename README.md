@@ -12,12 +12,6 @@
 
 </div>
 
-Better Instant Replay keeps the last few minutes of your game in memory, so you
-can save something after it happens. Nothing to start beforehand, nothing to
-edit afterwards, and no noticeable hit to performance.
-
-<img src="docs/clips-library.jpg" alt="The Clips page: a grid of saved clips with thumbnails, names, lengths and favorites">
-
 ## Looking for a better way to record on the Steam Deck?
 
 If Steam's built-in Game Recording isn't working well for you, Better Instant
@@ -26,6 +20,13 @@ Mode, and it works with non-Steam games too. When something good happens, save i
 with a button combo, or pick an exact length in the quick access menu. Clips are
 saved as MP4 files. You can trim them on the Deck and send them to your phone or
 computer over WiFi.
+
+Better Instant Replay keeps the last few minutes of your game in memory, so you
+can save something after it happens. Nothing to start beforehand, nothing to
+edit afterwards, and no noticeable hit to performance.
+
+
+<img src="docs/clips-library.jpg" alt="The Clips page: a grid of saved clips with thumbnails, names, lengths and favorites">
 
 ## Two ways to save
 
