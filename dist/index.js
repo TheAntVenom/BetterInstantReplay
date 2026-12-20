@@ -473,6 +473,11 @@ function Content() {
     row(h(Focusable, { style: { display: "flex", gap: "6px", width: "100%", marginTop: "6px" }, "flow-children": "horizontal" },
       h(DialogButton, { style: plain, onClick: () => navigate(CLIPS_ROUTE) }, "View clips"),
       h(DialogButton, { style: plain, onClick: () => navigate(SETTINGS_ROUTE) }, "⚙ Settings"))),
+    // Uploads on hold (sign-in or server identity: red), or clips queued for the server.
+    s.uploads && s.uploads.paused && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
+      errText("Uploads paused.", ` ${s.uploads.paused}`))),
+    s.uploads && !s.uploads.paused && s.uploads.waiting > 0 && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
+      `${s.uploads.waiting} clip${s.uploads.waiting === 1 ? "" : "s"} waiting to upload`)),
     // Recording is on but nothing has reached the buffer for a while (see STALL_HINT_SECONDS).
     s.screen_changed && row(h("div", { style: { fontSize: "12px", lineHeight: "16px", color: "#8b929a", marginTop: "2px" } },
       errText("The display changed, so the recording may be frozen or squeezed.", " You can still save what came before. Turn Replay buffer off and on to record the new display properly."))),
@@ -898,9 +903,128 @@ function UpdateSettings({ s, set }) {
   );
 }
 
+// A text box that saves when you leave it (not on every key, which would save a half-typed
+// server name). A password box starts empty each time and sends nothing unless you typed one.
+function UploadText({ value, onSave, ...props }) {
+  const [v, setV] = useState(value);
+  useEffect(() => setV(value), [value]);
+  return h(TextField, {
+    ...props,
+    value: v,
+    onChange: (e) => setV(e.target.value),
+    onBlur: () => { if (v !== value) onSave(v); if (props.bIsPassword) setV(""); },
+  });
+}
+
+// Settings › Upload: send clips to your own server over SFTP.
+function UploadSettings({ s, set }) {
+  const st = s.settings;
+  const [note, setNote] = useState({ text: "", bad: false });
+  const [testing, setTesting] = useState(false);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const say = (text, bad) => { if (mounted.current) { setNote({ text, bad: !!bad }); setTesting(false); } };
+  const tryCall = async (method, ...args) => {
+    try { return await call(method, ...args); } catch (e) { return { ok: false, error: String(e) }; }
+  };
+  const runTest = async () => {
+    setTesting(true);
+    const r = await tryCall("test_upload");
+    say(r.ok ? r.message : r.error, !r.ok);
+    return r;
+  };
+  // First use: show the server's fingerprint and ask before trusting it, then test.
+  // If a trusted server's fingerprint has changed, offer to trust the new one.
+  const testConnection = async () => {
+    say("");
+    const changed = !!st.upload_fingerprint;
+    if (changed) {
+      const t = await runTest();
+      if (t.ok) return;
+    }
+    setTesting(true);
+    const r = await tryCall("upload_fingerprint");
+    if (!r.ok) return changed ? setTesting(false) : say(r.error, true);
+    setTesting(false);
+    if (changed && r.fingerprint === "SHA256:" + st.upload_fingerprint) return;
+    confirmOnce({
+      strTitle: changed ? "Server fingerprint changed" : "Trust this server?",
+      strDescription: `${changed ? "New server fingerprint" : "Server fingerprint"}\n${r.fingerprint}\n\nOnly trust it if this is your server. Clips are only ever sent to a server with this fingerprint.`,
+      strOKButtonText: "Trust",
+      strCancelButtonText: "Cancel",
+      bDestructiveWarning: false,
+    }, async () => {
+      try { setState(await call("trust_fingerprint", r.fingerprint)); } catch (e) { return say(String(e), true); }
+      runTest();
+    });
+  };
+  const text = (key, label, description, extra) => h(UploadText, {
+    label, description, value: st[key] || "", onSave: (v) => set({ [key]: v.trim() }), ...extra,
+  });
+  const testDescription = note.text ? (note.bad ? errText(note.text) : note.text)
+    : st.upload_fingerprint ? `Trusted server: SHA256:${st.upload_fingerprint}` : "Checks the login, and asks you to trust the server the first time.";
+
+  return h(React.Fragment, null,
+    text("upload_host", "Server", "Where to send clips over SFTP, like nas.local or 192.168.1.5. Changing it asks you to trust the server again."),
+    h(UploadText, {
+      label: "Port", mustBeNumeric: true, value: String(st.upload_port || 22),
+      onSave: (v) => { const n = parseInt(v, 10); if (n > 0 && n < 65536) set({ upload_port: n }); },
+    }),
+    text("upload_user", "User"),
+    text("upload_dir", "Server folder", "Where clips go on the server. It's created if it doesn't exist. Empty is your home folder."),
+    h(ToggleField, {
+      label: "Subfolder per game",
+      description: "Puts each game's clips in its own folder inside the server folder.",
+      checked: st.upload_game_folders !== false,
+      onChange: (v) => set({ upload_game_folders: v }),
+    }),
+    h(DropdownItem, {
+      label: "Sign in with",
+      rgOptions: [{ data: "key", label: "SSH key" }, { data: "password", label: "Password" }],
+      selectedOption: st.upload_auth === "password" ? "password" : "key",
+      onChange: (o) => set({ upload_auth: o.data }),
+    }),
+    st.upload_auth !== "password" && text("upload_key", "Key file", "Leave empty to use your first key in ~/.ssh. Keys with a passphrase aren't supported."),
+    st.upload_auth === "password" && h(UploadText, {
+      label: s.settings.upload_password_set ? "Password (Saved)" : "Password",
+      description: "Stored as plain text in the plugin's settings file.",
+      bIsPassword: true, value: "",
+      onSave: (v) => { if (v) set({ upload_password: v }); },
+    }),
+    h(Field, { label: "Test connection", description: testDescription },
+      h(DialogButton, { style: { minWidth: "160px" }, disabled: testing || !st.upload_host, onClick: testConnection },
+        testing ? "Testing…" : "Test connection")),
+    h(ToggleField, {
+      label: "Upload every new clip",
+      description: "Sends each clip to the server as soon as it's saved.",
+      checked: !!st.upload_auto,
+      onChange: (v) => set({ upload_auto: v }),
+    }),
+    st.upload_auto && h(ToggleField, {
+      label: "Retry when back online",
+      description: "If the server can't be reached, clips wait and go once it can. Off marks them failed; Upload on a clip still works.",
+      checked: st.upload_retry !== false,
+      onChange: (v) => set({ upload_retry: v }),
+    }),
+    st.upload_auto && st.upload_retry !== false && h(UploadText, {
+      label: "Check every (seconds)",
+      description: "How often to check whether the server is back. It's also checked after the Deck wakes.",
+      mustBeNumeric: true, value: String(st.upload_retry_every || 60),
+      onSave: (v) => { const n = parseInt(v, 10); if (n >= 15 && n <= 3600) set({ upload_retry_every: n }); },
+    }),
+    st.upload_auto && h(ToggleField, {
+      label: "Remove the local copy after upload",
+      description: "Only after the server's copy is checked. Favorites are always kept.",
+      checked: !!st.upload_remove_local,
+      onChange: (v) => set({ upload_remove_local: v }),
+    }),
+  );
+}
+
 const SETTINGS_PAGES = [
   ["Audio", AudioSettings],
   ["Recording", RecordingSettings],
+  ["Upload", UploadSettings],
   ["Shortcut", ShortcutSettings],
   ["Troubleshooting", TroubleshootingSettings],
   ["Update", UpdateSettings],
@@ -1095,6 +1219,8 @@ const CLIPS_CSS = `
 .bir-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px; }
 .bir-tile { background: #1b1f26; border-radius: 6px; overflow: hidden; outline: 3px solid transparent; transition: outline-color .1s, transform .1s; }
 .bir-tile.gpfocus, .bir-tile:focus-within { outline-color: #fff; transform: scale(1.02); }
+.bir-uperr { display: none; font-size: 12px; padding: 0; margin: -6px 8px 8px; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.bir-tile.gpfocus .bir-uperr, .bir-tile:focus-within .bir-uperr { display: -webkit-box; }
 .bir-thumb { width: 100%; aspect-ratio: 16 / 10; object-fit: cover; display: block; background: #0d0f12; }
 .bir-name { font-size: 14px; padding: 6px 8px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bir-star { color: #ffc82c; }
@@ -1253,6 +1379,30 @@ function ShareBody({ info, report, shot }) {
         "The other device needs to be on the same WiFi as your Deck. Some networks, like public, school or guest WiFi, don't let devices reach each other.")));
 }
 
+// Upload status for a clip tile or button: what the backend last said (clip.upload from
+// list_clips), kept current by the "upload" events.
+function uploadLabel(u) {
+  return { uploaded: "Uploaded", waiting: "Waiting to upload", uploading: `Uploading ${u.percent || 0}%`, failed: "Upload failed" }[u.state] || "";
+}
+
+function useClipUpload(clip) {
+  const [up, setUp] = useState(clip.upload || null);
+  // Not reset when the path changes: favoriting moves the clip and the backend keeps the record.
+  useEffect(() => {
+    const l = api.addEventListener("upload", (path, st, percent, error) => {
+      if (path === clip.path) setUp({ state: st, percent, error });
+    });
+    return () => api.removeEventListener("upload", l);
+  }, [clip.path]);
+  return up;
+}
+
+async function uploadClip(clip) {
+  let r;
+  try { r = await call("upload_clip", clip.path); } catch (e) { r = { ok: false, error: String(e) }; }
+  if (!r || !r.ok) toast("Can't upload", (r && r.error) || "Unknown error", 5000);
+}
+
 // Share: first asks what to send, the clip (the default) or a screenshot of the frame the
 // player is paused on (at t seconds), then shows the QR code for it.
 async function shareClip(clip, t) {
@@ -1369,6 +1519,7 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
   const lastTime = useRef(0);      // where playback was, so a moved clip resumes in place
   const resume = useRef(null);     // { t, play } to apply after the source changes
   const firstPath = useRef(clip.path);
+  const upload = useClipUpload(clip);
   const [paused, setPaused] = useState(false);
   const [time, setTime] = useState(0);
   const [dur, setDur] = useState(clip.duration || 0);
@@ -1973,6 +2124,12 @@ function Player({ clip, base, onClose, onDeleted, onChanged, onOpen }) {
         onClick: () => { const x = v(); shareClip(clip, x ? x.currentTime : 0); },
         style: { width: "44px", padding: "6px 0" },
       }, h(ShareIcon, null)),
+      !trim && !editing && !full && !clip.recycled && S("upload_host", "") && pbtn({
+        ok: "Upload",
+        disabled: !!upload && (upload.state === "waiting" || upload.state === "uploading"),
+        onClick: () => uploadClip(clip),
+      }, upload && (upload.state === "waiting" || upload.state === "uploading") ? uploadLabel(upload)
+        : upload && (upload.state === "uploaded" || upload.state === "failed") ? "Upload again" : "Upload"),
       // Outside the bin, X recycles (see the controls above). In the bin: Restore, and Delete for good.
       !trim && !editing && !full && clip.recycled && pbtn({
         ok: "Restore",
@@ -2087,6 +2244,13 @@ function ClipsPage() {
     setPlaying({ clip: c, id: ++openCount });
   };
   useEffect(() => { load(); }, []);
+  // Upload progress and results reach the tiles as they happen (the backend sends the clip's path).
+  useEffect(() => {
+    const l = api.addEventListener("upload", (path, st, percent, error) => {
+      setData((prev) => prev && prev.clips && ({ ...prev, clips: prev.clips.map((c) => (c.path === path ? { ...c, upload: { state: st, percent, error } } : c)) }));
+    });
+    return () => api.removeEventListener("upload", l);
+  }, []);
 
   const all = data && data.clips ? data.clips : [];
   const binned = all.filter((c) => c.recycled);
@@ -2149,7 +2313,10 @@ function ClipsPage() {
         h("div", { className: "bir-name" }, c.favorite && h("span", { className: "bir-star" }, "★ "), c.name),
         h("div", { className: "bir-meta" },
           [c.duration == null ? "…" : clock(c.duration), new Date(c.mtime * 1000).toLocaleString(), c.location]
-            .filter(Boolean).join(" · ")),
+            .filter(Boolean).join(" · "),
+          c.upload && uploadLabel(c.upload) && " · ",
+          c.upload && (c.upload.state === "failed" ? errText(uploadLabel(c.upload)) : uploadLabel(c.upload))),
+        c.upload && c.upload.state === "failed" && c.upload.error && h("div", { className: "bir-uperr" }, errText(c.upload.error)),
       )),
     );
   }
@@ -2235,6 +2402,19 @@ export default function () {
   const diskListener = api.addEventListener("low_disk", (need, room) => {
     toast("Low disk space", `Replay buffer needs about ${need}, room for ${room}`, 8000);
   });
+  const pausedListener = api.addEventListener("upload_paused", (reason) => {
+    toast("Uploads paused", reason, 6000);
+  });
+  // One toast per clip per change of result (progress events repeat "uploading").
+  const lastUpload = new Map();
+  const uploadListener = api.addEventListener("upload", (path, st, percent, error) => {
+    const was = lastUpload.get(path);
+    lastUpload.set(path, st);
+    if (st === was) return;
+    const name = path.split(/[\\/]/).pop();
+    if (st === "uploaded") toast("Uploaded", name);
+    else if (st === "failed") toast("Upload failed", `${name}${error ? `: ${error}` : ""}`, 6000);
+  });
   try {
     api.routerHook.addRoute(CLIPS_ROUTE, ClipsPage, { exact: true });
     api.routerHook.addRoute(SETTINGS_ROUTE, SettingsPage, { exact: true });
@@ -2272,6 +2452,8 @@ export default function () {
       api.removeEventListener("screen_changed", screenListener);
       api.removeEventListener("low_memory", memListener);
       api.removeEventListener("low_disk", diskListener);
+      api.removeEventListener("upload", uploadListener);
+      api.removeEventListener("upload_paused", pausedListener);
       api.removeEventListener("combo", comboListener);
       if (hold) { clearInterval(hold.timer); hold = null; setHomeButtons(true); }
     },

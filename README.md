@@ -56,6 +56,10 @@ the last three minutes. The tick speed and length are up to you.
 - **Share over WiFi.** Scan a QR code, or open the link on any device on your
   WiFi, and the clip downloads. Or share a screenshot of the frame you paused
   on. No cables, accounts or uploads.
+- **Upload to your own server.** Send clips over SFTP to a NAS, a router share or
+  any home box, with a button in the player or automatically after every save.
+  Uploads that can't reach the server are retried, and the local copy is only
+  removed once the server's copy is checked.
 - **Survives sleep.** Close the Deck mid-session and your replay is still there
   when you wake it.
 - **Ready to share.** Normal `.mp4` files named after the game, like
@@ -89,6 +93,10 @@ always kept.
 | Video quality | Low to Maximum (3 to 16 Mbps on the Deck's screen, more when docked, up to 4K) | High (8 Mbps) |
 | Save clips to | Internal storage or SD card | Internal |
 | Game audio / Microphone | On or off / any connected mic | On / Off |
+| Upload: server, port, user, folder | Where clips go over SFTP. Test connection shows the server's fingerprint so you can trust it | Not set up |
+| Upload: sign in with | SSH key (without a passphrase) or password, which is stored as plain text in the plugin's settings file | SSH key |
+| Subfolder per game | On / off | On |
+| Upload every new clip | On / off, with Retry when back online (and how often to check, 15–3600 s, default 60) and Remove the local copy after upload (favorites are always kept) | Off |
 
 ## Good to know
 
