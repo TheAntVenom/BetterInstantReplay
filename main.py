@@ -101,6 +101,19 @@ DEFAULTS = {
     "mic_source": "",  # "" = default microphone, otherwise a PulseAudio/PipeWire source name
     "quick_save_seconds": 30,  # the panel's [ − 0:30 + ] quick-save length
     "update_check": True,  # look for a newer release about once a day
+    "upload_host": "",  # empty = uploads not set up
+    "upload_port": 22,
+    "upload_user": "",
+    "upload_dir": "",  # a folder not starting with / is relative to the login's home
+    "upload_game_folders": True,  # one subfolder per game
+    "upload_auth": "key",  # "key" or "password"
+    "upload_key": "",  # "" = the first key in ~/.ssh
+    "upload_password": "",  # stored as plain text; never sent to the page
+    "upload_fingerprint": "",  # the trusted server key (base64 SHA-256), set by Test connection
+    "upload_auto": False,
+    "upload_retry": True,  # keep auto-uploads waiting while the server is out of reach
+    "upload_retry_every": 60,  # seconds between checks for the server coming back (15-3600)
+    "upload_remove_local": False,  # after a checked auto-upload; favorites are kept
 }
 
 # Settings that need the capture pipeline restarted when they change.
@@ -1354,6 +1367,223 @@ def share_code() -> str:
     return "".join(secrets.choice(SHARE_CODE_LETTERS) for _ in range(SHARE_CODE_LEN))
 
 
+# Upload to your own server (SFTP)
+
+# Changing where or as whom we connect means the trusted server fingerprint no longer applies.
+UPLOAD_IDENTITY_KEYS = {"upload_host", "upload_port", "upload_user"}
+
+
+def retry_every(v) -> int:
+    """The server-back check interval, clamped to 15-3600 s (60 if not a number)."""
+    try:
+        return min(3600, max(15, int(v)))
+    except (TypeError, ValueError, OverflowError):
+        return 60
+
+
+def upload_game(stem: str) -> str:
+    """The game part of '<game> YYYY-MM-DD HH-MM-SS (<len>)', or 'Other' for any other name."""
+    m = re.match(r"^(.+?) \d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2} \([^)]*\)$", stem)
+    return m.group(1) if m else "Other"
+
+
+def remote_folder(settings: dict, game: str) -> str:
+    """Where a clip goes on the server. A folder not starting with / is relative to the login's home."""
+    raw = settings.get("upload_dir") or ""
+    base = raw.rstrip("/")
+    if not settings.get("upload_game_folders"):
+        return base or ("/" if raw.startswith("/") else "")
+    if not base and not raw.startswith("/"):
+        return safe_filename(game)
+    return f"{base}/{safe_filename(game)}"
+
+
+def sftp_url(settings: dict, path: str, folder: bool = False) -> str:
+    """curl's URL for a server path: each segment percent-encoded, '/~/' for the login's home."""
+    segments = [urllib.parse.quote(seg, safe="") for seg in path.split("/") if seg]
+    if not path.startswith("/"):
+        segments.insert(0, "~")
+    url = f"sftp://{settings.get('upload_host', '')}:{settings.get('upload_port', 22)}/" + "/".join(segments)
+    return url + "/" if folder and not url.endswith("/") else url
+
+
+def listing_sizes(text: str) -> dict:
+    """name -> size from curl's 'ls -l' style SFTP listing. Names may contain spaces."""
+    sizes = {}
+    for line in text.splitlines():
+        parts = line.split(None, 8)
+        if len(parts) < 9 or not parts[4].isdigit() or parts[8] in (".", ".."):
+            continue
+        sizes[parts[8]] = int(parts[4])
+    return sizes
+
+
+def fingerprint_from_error(text: str) -> str | None:
+    """The server's real fingerprint, which curl prints when a pinned one doesn't match."""
+    m = re.search(r"Remote (\S+) is not equal to", text or "")
+    return m.group(1) if m else None
+
+
+def free_remote_name(names: set, name: str) -> str:
+    """Same rule as Plugin._free_name, against names already on the server."""
+    stem, suffix = Path(name).stem, Path(name).suffix
+    out, n = name, 2
+    while out in names:
+        out = f"{stem} ({n}){suffix}"
+        n += 1
+    return out
+
+
+def curl_config(settings: dict) -> str:
+    """curl -K config text, fed on stdin so the password never reaches a command line."""
+    def esc(v):
+        return str(v).replace("\\", "\\\\").replace('"', '\\"')
+    password = settings.get("upload_password", "") if settings.get("upload_auth") == "password" else ""
+    return f'user = "{esc(settings.get("upload_user", ""))}:{esc(password)}"\n'
+
+
+def upload_key_path(settings: dict, home: str) -> str | None:
+    """The chosen key file, else the first of the usual ones in ~/.ssh."""
+    if settings.get("upload_key"):
+        return settings["upload_key"]
+    for name in ("id_ed25519", "id_ecdsa", "id_rsa"):
+        p = Path(home) / ".ssh" / name
+        if p.exists():
+            return str(p)
+    return None
+
+
+def classify_upload_error(rc: int, out: str) -> str:
+    """Sort a curl failure into what the queue should do: offline, dropped, auth, identity or failed."""
+    low = (out or "").lower()
+    if rc == 60 or "mismatch sha256 fingerprint" in low:
+        return "identity"
+    if rc in (58, 67) or "private key" in low or "passphrase" in low:
+        return "auth"
+    if rc in (6, 7) or (rc == 28 and "operation timed out" not in low):
+        return "offline"  # a timeout before any data moved: no session was established
+    if rc in (18, 28, 55, 56):
+        return "dropped"
+    return "failed"
+
+
+def upload_error(kind: str, out: str) -> str:
+    """Plain-English text for a failure class; 'failed' shows curl's own last line."""
+    if kind == "offline":
+        return "Can't reach the server."
+    if kind == "auth":
+        extra = " Use a key without a passphrase." if "passphrase" in (out or "").lower() else ""
+        return "The server didn't accept the sign-in." + extra
+    if kind == "identity":
+        return "The server's identity changed. If you expected this, run Test connection again."
+    lines = [l.strip() for l in (out or "").splitlines() if l.strip() and "%" not in l and "#" not in l]
+    return lines[-1] if lines else "The upload didn't finish."
+
+
+async def sftp_curl(settings: dict, args: list, timeout: float, on_progress=None) -> tuple:
+    """Run curl against the server at low priority; the sign-in goes in on stdin, not argv.
+    Returns (rc, output). on_progress(percent) is fed from curl's progress bar."""
+    cmd = ["nice", "-n", "19", "ionice", "-c", "3", "curl", "-S" if on_progress else "-sS", "--connect-timeout", "15",
+           "--hostpubsha256", settings.get("upload_fingerprint", "")]
+    if on_progress:
+        cmd.append("--progress-bar")
+    if settings.get("upload_auth") != "password":
+        key = upload_key_path(settings, deck_home())
+        if not key:
+            return 58, "No private key found in ~/.ssh"
+        cmd += ["--key", key]
+    cmd += ["-K", "-"] + list(args)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT, env=clean_env())
+    except FileNotFoundError as e:
+        return 127, f"{e.filename or cmd[0]}: not found"
+    proc.stdin.write(curl_config(settings).encode())
+    try:
+        await proc.stdin.drain()
+    except ConnectionError:
+        pass  # curl already quit; its output says why
+    proc.stdin.close()
+
+    async def read() -> bytes:
+        if not on_progress:
+            return (await proc.communicate())[0] or b""
+        buf, last = b"", -1
+        while chunk := await proc.stdout.read(256):
+            buf += chunk
+            # curl pads the figure with a space before it, so a window cut mid-number can't match
+            m = re.findall(rb"\s(\d+)(?:\.\d)?%", buf[-24:])
+            if m and int(m[-1]) != last:
+                last = int(m[-1])
+                on_progress(min(last, 100))
+        await proc.wait()
+        return buf
+
+    try:
+        out = await asyncio.wait_for(read(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return 28, "curl: (28) Operation timed out"
+    except asyncio.CancelledError:
+        proc.kill()  # the clip was recycled: stop sending it
+        raise
+    return proc.returncode, out.decode(errors="replace")
+
+
+async def sftp_fetch_fingerprint(settings: dict) -> tuple:
+    """Connect with a pin that can't match: curl's mismatch error names the server's real key."""
+    rc, out = await sftp_curl(dict(settings, upload_fingerprint="A" * 43 + "="),
+                              [sftp_url(settings, "/", folder=True)], 30)
+    fp = fingerprint_from_error(out)
+    if fp:
+        return fp, ""
+    return None, upload_error(classify_upload_error(rc, out), out)
+
+
+def _quote(path: str) -> str:
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+async def sftp_upload_file(settings: dict, local: Path, folder: str, name: str, replaces: str | None,
+                           on_progress=None) -> tuple:
+    """Put one file on the server as .<name>.part, check its size in the listing, then rename it
+    into place. Returns (outcome, remote_path, error); outcome is 'uploaded' or a failure class."""
+    def join(n):
+        return folder.rstrip("/") + "/" + n if folder else n
+
+    async def curl(args, timeout, progress=None):
+        rc, out = await sftp_curl(settings, args, timeout, progress)
+        if rc == 0:
+            return None, out
+        kind = classify_upload_error(rc, out)
+        return (kind, "", upload_error(kind, out)), out
+
+    part, size = join(f".{name}.part"), local.stat().st_size
+    fail, _ = await curl(["-T", str(local), "--ftp-create-dirs", sftp_url(settings, part)],
+                         60 + size / 20000, on_progress)
+    if fail:
+        return fail
+    fail, listing = await curl([sftp_url(settings, folder, folder=True)], 60)
+    if fail:
+        return fail
+    sizes = listing_sizes(listing)
+    folder_url = sftp_url(settings, folder, folder=True)
+    if sizes.get(f".{name}.part") != size:
+        await curl(["-Q", f"rm {_quote(part)}", folder_url], 60)  # a short copy must not linger
+        return "failed", "", "The server's copy is incomplete."
+    quotes = []
+    if replaces and join(replaces.rsplit("/", 1)[-1]) == replaces:  # earlier clip is in this folder
+        final = replaces.rsplit("/", 1)[-1]
+        if final in sizes:
+            quotes.append(f"rm {_quote(join(final))}")
+    else:
+        final = free_remote_name(set(sizes), name)
+    quotes.append(f"rename {_quote(part)} {_quote(join(final))}")
+    fail, _ = await curl([x for q in quotes for x in ("-Q", q)] + [folder_url], 60)
+    return fail or ("uploaded", join(final), "")
+
+
 class ShareServer:
     """Serves one clip to the local network while the Share pop-up is open. Bound to the
     Deck's own network address only, behind a random token, and only that clip: a small
@@ -2085,6 +2315,15 @@ class Plugin:
     engines: list[Engine] = []
     variant_index: int = 0
     failures: int = 0
+    upload_paused: str = ""  # why uploads are on hold (sign-in or identity); "" = running
+    upload_data: dict | None = None  # uploads.json: {"clips": {path: record}, "order": [path, ...]}
+    upload_offline: bool = False  # the server didn't answer: waiting auto-uploads hold until the watchdog sees it
+    upload_probe_at: float = 0.0  # monotonic time of the next reachability check
+    upload_current: Path | None = None  # the clip being uploaded (follows renames)
+    upload_job: asyncio.Task | None = None  # its sftp_upload_file, so a recycle can cancel it
+    upload_percent: int = 0
+    upload_wake: asyncio.Event | None = None
+    upload_task: asyncio.Task | None = None
     status: str = "stopped"
     error: str = ""
     started_at: float = 0.0
@@ -2721,11 +2960,16 @@ class Plugin:
             except Exception:
                 logger.exception("share check")
             if slept > SLEEP_GAP:
+                Plugin.upload_probe_at = 0.0  # look for the server right after a wake
                 try:
                     await self._after_sleep(slept)
                 except Exception:
                     logger.exception("after sleep")
                 continue
+            try:
+                await self._check_upload_server()
+            except Exception:
+                logger.exception("upload server check")
             try:
                 self._prune_parts()
             except Exception:
@@ -3151,6 +3395,8 @@ class Plugin:
             logger.info(f"Saved clip {out} ({duration:.1f}s)")
             save_note.append(f"Result: {out.name}, {duration:.2f} s long (asked {seconds:.0f} s, window {length:.2f} s)")
             save_note += await self._stream_starts(out)
+            if Plugin.settings.get("upload_auto"):
+                self._enqueue(out, True, game=app_name or "Replay")
             return {"ok": True, "seconds": duration, "label": fmt_duration(duration),
                     "path": str(out), "folder": str(out_dir), "note": note,
                     "requested": seconds, "short": short}
@@ -3564,6 +3810,37 @@ class Plugin:
         rows = ["".join("1" if d else "0" for d in row) for row in qr_matrix(share.url)]
         return {"ok": True, "url": share.url, "qr": rows, "name": clip.name, "size": share.size}
 
+    async def upload_fingerprint(self):
+        """Ask the server for its host key (as curl sees it) so the page can offer to trust it."""
+        if not Plugin.settings.get("upload_host"):
+            return {"ok": False, "error": "Enter the server address first."}
+        fp, error = await sftp_fetch_fingerprint(Plugin.settings)
+        return {"ok": True, "fingerprint": "SHA256:" + fp} if fp else {"ok": False, "error": error}
+
+    async def trust_fingerprint(self, fingerprint: str):
+        Plugin.settings["upload_fingerprint"] = fingerprint.removeprefix("SHA256:").strip()
+        await self._save_settings()
+        Plugin.upload_paused = ""
+        self._wake_uploads()
+        return await self.get_state()
+
+    async def test_upload(self):
+        """Write a tiny file to the server's folder and remove it again."""
+        s = Plugin.settings
+        if not s.get("upload_fingerprint"):
+            return {"ok": False, "error": "Trust the server first."}
+        folder = remote_folder(dict(s, upload_game_folders=False), "")
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / ".better-instant-replay-test"
+            probe.write_text("Better Instant Replay connection test\n")
+            outcome, remote, error = await sftp_upload_file(s, probe, folder, probe.name, None)
+        if outcome != "uploaded":
+            return {"ok": False, "error": error}
+        await sftp_curl(s, ["-Q", f"rm {_quote(remote)}", sftp_url(s, folder, folder=True)], 60)
+        Plugin.upload_paused = ""
+        self._wake_uploads()
+        return {"ok": True, "message": f"Connected. Clips will go to {folder or 'your home folder'}."}
+
     async def share_screenshot(self, path: str, at: float = 0.0):
         """Share one frame of a clip (the one at `at` seconds, where the player was paused) as
         a PNG, the same way as a clip. Also returns a small JPEG of it for the pop-up."""
@@ -3717,7 +3994,7 @@ class Plugin:
         if current and not any(l["path"] == current for l in locations):
             locations.append({"label": "SD card (not inserted)", "path": current, "missing": True})
         return {
-            "settings": Plugin.settings,
+            "settings": {**Plugin.settings, "upload_password": "", "upload_password_set": bool(Plugin.settings.get("upload_password"))},
             "status": Plugin.status,
             "error": Plugin.error,
             "engine": getattr(Plugin, "engine_desc", ""),
@@ -3750,6 +4027,9 @@ class Plugin:
             "audio_tracks": Plugin.audio_tracks,
             "mic_note": Plugin.mic_note,
             "update": self._update_state(),
+            "uploads": {"waiting": sum(r.get("state") == "waiting" for r in self._uploads()["clips"].values()),
+                        "paused": Plugin.upload_paused,
+                        "current": str(Plugin.upload_current) if Plugin.upload_current else None},
         }
 
     # ----------------------------- clips page --------------------------- #
@@ -3805,6 +4085,231 @@ class Plugin:
                 self._thumbs()[str(new)] = round(t, 3)
         self._save_thumbs()
 
+    # ---- Uploads: uploads.json {"clips": {path: record}, "order": [path, ...]} ---- #
+    #
+    # Beside thumbnails.json, and carried along the same way. A record is {state, remote, error,
+    # auto, replaces, game, attempts, next_try}; state is waiting / uploading / uploaded / failed,
+    # or "" for a trimmed clip that only remembers the remote file it will replace.
+
+    def _uploads(self) -> dict:
+        if Plugin.upload_data is None:
+            try:
+                data = json.loads((Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "uploads.json").read_text(encoding="utf-8"))
+                clips = {p: r for p, r in data["clips"].items() if isinstance(r, dict)}
+            except Exception:
+                data, clips = {}, {}
+            for rec in clips.values():
+                if rec.get("state") == "uploading":
+                    rec["state"] = "waiting"  # the Deck slept or restarted mid-upload; a stale .part is overwritten
+            order = [p for p in data.get("order", []) if clips.get(p, {}).get("state") == "waiting"]
+            order += [p for p, r in clips.items() if r.get("state") == "waiting" and p not in order]
+            Plugin.upload_data = {"clips": clips, "order": order}
+        return Plugin.upload_data
+
+    def _save_uploads(self):
+        try:
+            f = Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "uploads.json"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps(self._uploads(), indent=1), encoding="utf-8")
+        except Exception:
+            logger.exception("Could not save uploads.json")
+
+    def _move_upload(self, old: Path, new: Path | None):
+        """Carry a clip's upload record to its new path (None = forget it)."""
+        d = self._uploads()
+        rec = d["clips"].pop(str(old), None)
+        if rec is not None and new is not None:
+            d["clips"][str(new)] = rec
+        if str(old) in d["order"]:
+            if new is None:
+                d["order"].remove(str(old))
+            else:
+                d["order"][d["order"].index(str(old))] = str(new)
+        if Plugin.upload_current == old:
+            Plugin.upload_current = new  # the worker finds the clip again through this
+        self._save_uploads()
+
+    def _cancel_upload(self, clip: Path):
+        """A recycled clip is not uploaded: leave the queue, and stop a transfer already running."""
+        rec = self._uploads()["clips"].get(str(clip))
+        if rec and rec["state"] in ("waiting", "uploading"):
+            self._move_upload(clip, None)
+            if rec["state"] == "uploading" and Plugin.upload_job:
+                Plugin.upload_job.cancel()
+
+    def _emit_upload(self, clip: Path, state: str, percent: int = 0, error: str = ""):
+        try:
+            asyncio.get_running_loop().create_task(decky.emit("upload", str(clip), state, percent, error))
+        except RuntimeError:
+            pass
+
+    def _pause_uploads(self, reason: str):
+        was, Plugin.upload_paused = Plugin.upload_paused, reason
+        if reason and not was:  # one toast per running-to-paused change
+            try:
+                asyncio.get_running_loop().create_task(decky.emit("upload_paused", reason))
+            except RuntimeError:
+                pass
+
+    def _wake_uploads(self):
+        if Plugin.upload_wake:
+            Plugin.upload_wake.set()
+
+    def _upload_info(self, clip: Path) -> dict | None:
+        rec = self._uploads()["clips"].get(str(clip))
+        if not rec or not rec.get("state"):
+            return None
+        percent = Plugin.upload_percent if rec["state"] == "uploading" else 100 if rec["state"] == "uploaded" else 0
+        return {"state": rec["state"], "error": rec.get("error", ""), "percent": percent}
+
+    def _enqueue(self, clip: Path, auto: bool, game: str | None = None, replaces: str | None = None):
+        d, key = self._uploads(), str(clip)
+        old = d["clips"].get(key) or {}
+        if old.get("state") == "uploading":
+            return
+        if replaces is None and old.get("state") == "":
+            replaces = old.get("replaces")  # a trim that is to take an uploaded clip's place
+        d["clips"][key] = {"state": "waiting", "remote": old.get("remote", ""), "error": "", "auto": auto,
+                           "replaces": replaces, "game": game or old.get("game") or upload_game(clip.stem),
+                           "attempts": 0, "next_try": 0}
+        if key in d["order"]:
+            d["order"].remove(key)
+        d["order"].insert(0 if not auto else len(d["order"]), key)  # a manual upload goes first
+        self._save_uploads()
+        self._emit_upload(clip, "waiting")
+        self._wake_uploads()
+
+    async def upload_clip(self, path: str):
+        server = Plugin.clip_server
+        clip = server.resolve(path) if server else None
+        if not clip:
+            return {"ok": False, "error": "Clip not found (moved or deleted?)"}
+        self._enqueue(clip, False)
+        return {"ok": True}
+
+    def _next_upload(self) -> tuple:
+        """(the clip to upload now, or None; seconds until a waiting clip is due, or None)."""
+        if Plugin.upload_paused:
+            return None, None
+        d, soon = self._uploads(), None
+        for p in d["order"]:
+            rec = d["clips"].get(p, {})
+            if rec.get("state") != "waiting" or (Plugin.upload_offline and rec.get("auto")):
+                continue
+            due = rec.get("next_try", 0) - time.time()
+            if due <= 0:
+                return p, None
+            soon = due if soon is None else min(soon, due)
+        return None, soon
+
+    async def _upload_next(self):
+        """Upload the oldest waiting clip that's due. True if one ran, else how long to wait."""
+        path, soon = self._next_upload()
+        if path is None:
+            return soon
+        s, clip = dict(Plugin.settings), Path(path)
+        rec = self._uploads()["clips"][path]
+        if not s.get("upload_fingerprint"):
+            self._pause_uploads("Trust the server in Settings › Upload first.")
+            return True
+        rec.update(state="uploading", error="")
+        Plugin.upload_current, Plugin.upload_percent = clip, 0
+        self._save_uploads()
+        self._emit_upload(clip, "uploading")
+        folder, shown = remote_folder(s, rec.get("game") or "Other"), [0.0]
+
+        def progress(percent: int):
+            Plugin.upload_percent = percent
+            if time.monotonic() - shown[0] >= 1:  # about once a second
+                shown[0] = time.monotonic()
+                self._emit_upload(Plugin.upload_current or clip, "uploading", percent)
+        try:
+            job = Plugin.upload_job = asyncio.ensure_future(
+                sftp_upload_file(s, clip, folder, clip.name, rec.get("replaces"), progress))
+            try:
+                await asyncio.wait([job])
+            except asyncio.CancelledError:
+                job.cancel()  # the plugin is unloading
+                raise
+            if job.cancelled():  # recycled: the record is gone, the half-sent copy shouldn't stay
+                part = f"{folder.rstrip('/')}/.{clip.name}.part"
+                await sftp_curl(s, ["-Q", f"rm {_quote(part)}", sftp_url(s, folder, folder=True)], 60)
+                return True
+            result = job.result()
+        except Exception as e:
+            logger.exception("upload")
+            result = ("failed", "", "Clip not found (moved or deleted?)" if isinstance(e, FileNotFoundError) else str(e))
+        finally:
+            Plugin.upload_job = None
+        clip, Plugin.upload_current = Plugin.upload_current, None
+        rec = self._uploads()["clips"].get(str(clip)) if clip else None
+        if rec is not None:
+            self._finish_upload(clip, rec, *result)
+        return True
+
+    def _finish_upload(self, clip: Path, rec: dict, outcome: str, remote: str, error: str):
+        """Apply the outcome rules to a clip's record (clip is where it is now, after any rename)."""
+        state = "failed"
+        if outcome == "uploaded":
+            state = "uploaded"
+            rec.update(remote=remote, error="", replaces=None, attempts=0)
+        elif outcome == "offline" and rec["auto"] and Plugin.settings.get("upload_retry", True):
+            state, Plugin.upload_offline = "waiting", True  # the watchdog says when the server is back
+        elif outcome == "dropped" and rec["auto"]:
+            rec["attempts"] += 1
+            if rec["attempts"] < 3:
+                state, rec["next_try"] = "waiting", time.time() + (60, 300, 900)[rec["attempts"] - 1]
+        elif outcome in ("auth", "identity"):
+            state = "waiting"
+            self._pause_uploads(error)
+        if state == "failed":
+            rec["error"] = error
+        rec["state"] = state
+        if state != "waiting":
+            self._uploads()["order"][:] = [p for p in self._uploads()["order"] if p != str(clip)]
+        self._save_uploads()
+        self._emit_upload(clip, state, 100 if state == "uploaded" else 0, rec["error"])
+        # Only a verified, automatic upload of a clip that isn't a favorite (now) frees the space.
+        if state == "uploaded" and rec["auto"] and Plugin.settings.get("upload_remove_local") \
+                and clip.parent.name != FAVORITES:
+            try:
+                clip.unlink()
+                self._forget(clip)
+                logger.info(f"Uploaded {clip.name}; local copy removed")
+            except OSError:
+                logger.exception("removing the local copy")
+
+    async def _upload_worker(self):
+        Plugin.upload_wake = asyncio.Event()
+        while True:
+            try:
+                wait = await self._upload_next()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("upload worker")
+                wait = 30
+            if wait is True:
+                continue
+            Plugin.upload_wake.clear()  # nothing awaited since the check above, so no wake-up is lost
+            try:
+                await asyncio.wait_for(Plugin.upload_wake.wait(), wait)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _check_upload_server(self):
+        """While auto-uploads wait for an unreachable server: try the port every upload_retry_every s (and after a wake)."""
+        if not Plugin.upload_offline or time.monotonic() < Plugin.upload_probe_at:
+            return
+        Plugin.upload_probe_at = time.monotonic() + retry_every(Plugin.settings.get("upload_retry_every"))
+        host, port = Plugin.settings.get("upload_host", ""), int(Plugin.settings.get("upload_port", 22))
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, lambda: socket.create_connection((host, port), 5).close())
+        except OSError:
+            return
+        Plugin.upload_offline = False
+        self._wake_uploads()
+
     async def set_thumbnail(self, path: str, seconds=None):
         """Use the frame at `seconds` as the clip's thumbnail; None goes back to the default."""
         server = Plugin.clip_server
@@ -3855,6 +4360,7 @@ class Plugin:
         drop_cached(clip)
         Plugin.probe_cache.pop(str(clip), None)
         self._move_thumb(clip, dest)
+        self._move_upload(clip, dest)
         logger.info(f"Renamed {clip} -> {dest}")
         return {"ok": True, "path": str(dest), "name": dest.stem}
 
@@ -3950,7 +4456,8 @@ class Plugin:
                         continue
                     clips.append({"path": str(f), "name": f.stem, "mtime": st.st_mtime,
                                   "size": st.st_size, "location": where, "favorite": kind == "fav",
-                                  "recycled": kind == "bin", "thumb": self._thumb_time(f)})
+                                  "recycled": kind == "bin", "thumb": self._thumb_time(f),
+                                  "upload": self._upload_info(f)})
         clips.sort(key=lambda c: c["mtime"], reverse=True)
         # Only what's already known: the page shows the list at once and asks
         # probe_clips for the rest a few at a time ("duration": None until then).
@@ -4100,6 +4607,7 @@ class Plugin:
                 n += 1
             os.rename(clip, dest)  # same folder tree, same drive: an instant rename
             self._move_thumb(clip, dest)
+            self._move_upload(clip, dest)
         except Exception as e:
             logger.exception("favorite_clip")
             return {"ok": False, "error": str(e)}
@@ -4204,6 +4712,9 @@ class Plugin:
         tmp = None
         try:
             start, end = float(start), float(end)
+            rec = self._uploads()["clips"].get(str(clip)) or {}
+            if rec.get("state") == "uploading":
+                return {"ok": False, "error": "Still uploading this clip. Try again when it's done."}
             keys, _ = await self._keyframes(clip)
             info = await self._probe_clip(clip)
             dur = info["duration"] or end
@@ -4252,6 +4763,17 @@ class Plugin:
                     self._save_thumbs()
             elif discard_original:  # the chosen frame moves with the cut, if it's still in it
                 self._move_thumb(clip, final, shift=key, length=end - key)
+            game = rec.get("game") or upload_game(clip.stem)
+            replaces = None
+            if discard_original:  # the cut takes the original's place: it isn't uploaded, but replaces its remote file
+                replaces = rec.get("remote") if rec.get("state") == "uploaded" else rec.get("replaces")
+                self._move_upload(clip, None)  # (a recycled original's record already went to the bin with it)
+            if replaces:
+                self._uploads()["clips"][str(final)] = {"state": "", "remote": "", "error": "", "auto": False,
+                                                        "replaces": replaces, "game": game, "attempts": 0, "next_try": 0}
+                self._save_uploads()
+            if Plugin.settings.get("upload_auto"):
+                self._enqueue(final, True, game)  # picks up `replaces` from the record above
             logger.info(f"Trimmed {clip} [{key:.3f}-{end:.3f}] -> {final}"
                         f"{' (original replaced)' if discard_original else ''}")
             st = final.stat()
@@ -4329,6 +4851,7 @@ class Plugin:
         drop_cached(clip)
         Plugin.probe_cache.pop(str(clip), None)
         self._move_thumb(clip, None)
+        self._move_upload(clip, None)
         rec = self._bin_record()
         if rec.pop(str(clip), None) is not None:
             self._save_bin_record(rec)
@@ -4351,8 +4874,10 @@ class Plugin:
         bin_dir = root / RECYCLE
         bin_dir.mkdir(parents=True, exist_ok=True)
         dest = self._free_name(bin_dir, clip.name)
+        self._cancel_upload(clip)
         os.rename(clip, dest)
         self._move_thumb(clip, dest)
+        self._move_upload(clip, dest)
         drop_cached(clip)
         Plugin.probe_cache.pop(str(clip), None)
         rec = self._bin_record()
@@ -4399,6 +4924,7 @@ class Plugin:
             dest = self._free_name(dest_dir, name)
             os.rename(clip, dest)
             self._move_thumb(clip, dest)
+            self._move_upload(clip, dest)
         except Exception as e:
             logger.exception("restore_clip")
             return {"ok": False, "error": str(e)}
@@ -4465,9 +4991,21 @@ class Plugin:
             patch["video_bitrate_kbps"] = quality_level(patch["video_bitrate_kbps"])
         if "ram_max_gb" in patch:
             patch["ram_max_gb"] = ram_max_gb(patch["ram_max_gb"])
+        v = patch.get("upload_retry_every")
+        if "upload_retry_every" in patch and not (type(v) is int and retry_every(v) == v):
+            del patch["upload_retry_every"]  # out of range: keep the saved value
+        # The page sends upload_password only when the user typed one: an empty value from an
+        # untouched field would otherwise wipe the saved password.
         changed = {k for k, v in patch.items() if k in DEFAULTS and Plugin.settings.get(k) != v}
         for k in changed:
             Plugin.settings[k] = patch[k]
+        if changed & UPLOAD_IDENTITY_KEYS:
+            Plugin.settings["upload_fingerprint"] = ""  # a different server must be trusted again
+        if any(k.startswith("upload_") for k in changed):  # waiting uploads get a fresh start
+            Plugin.upload_offline = False
+            if changed & (UPLOAD_IDENTITY_KEYS | {"upload_auth", "upload_key", "upload_password"}):
+                Plugin.upload_paused = ""
+            self._wake_uploads()
         await self._save_settings()
         if "video_bitrate_kbps" in changed:
             await self._probe()
@@ -4741,6 +5279,7 @@ class Plugin:
             logger.exception("button reader")
         Plugin.watchdog_task = loop.create_task(self._watchdog())
         loop.create_task(self._auto_download())
+        Plugin.upload_task = loop.create_task(self._upload_worker())
         Plugin.update_task = loop.create_task(self._update_loop())
         try:
             Plugin.clip_server = ClipServer(self._clip_roots, self._thumb_time)
@@ -4766,6 +5305,8 @@ class Plugin:
             Plugin.watchdog_task.cancel()
         if Plugin.update_task:
             Plugin.update_task.cancel()
+        if Plugin.upload_task:
+            Plugin.upload_task.cancel()
         try:
             self._save_probe_cache()
         except Exception:
